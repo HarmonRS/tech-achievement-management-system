@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+client/node_modules/
+server/node_modules/
+server/server/node_modules/
+server/server/
+
+# Build outputs
+client/build/
+dist/
+
+# Runtime data
+server/uploads/
+server/logs/
+
+# Environment
+.env
+.env.*
+!.env.example
+server/.env
+!server/.env.example
+client/.env
+client/.env.*
+
+# Local caches
+client/.npm-cache/
+
+# IDE / OS
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local release artifacts
+_release/
+
+# Large local installers
+配置包/
