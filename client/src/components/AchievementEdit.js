@@ -100,6 +100,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
     if (open && id) {
       setRemovedAttachmentIds([]);
       setNewFileList([]);
+      setExistingAttachments([]);
       fetchDetails();
       fetchDicts();
     }

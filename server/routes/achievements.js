@@ -1551,7 +1551,9 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
             [id, name, main_contributors_str, all_contributors_str, contributor_phones_str, achievement_date, remarks, JSON.stringify(processedContributors), assignedDepartments]
         );
 
-        // 附件：先删被移除的（记录与文件），再追加本次新上传的
+        // 附件：先删记录，文件路径先攒起来，等事务提交后再删文件
+        // 这样即使后面回滚，也不会出现“库里有记录、磁盘上文件已经没了”的脏状态
+        const filesToRemove = [];
         if (removedAttachmentIds.length > 0) {
             const removedRes = await client.query(
                 'SELECT id, file_path FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
@@ -1559,9 +1561,7 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
             );
             for (const row of removedRes.rows) {
                 const filePath = findFile(row.file_path);
-                if (filePath) {
-                    try { fs.unlinkSync(filePath); } catch (e) {}
-                }
+                if (filePath) filesToRemove.push(filePath);
             }
             await client.query(
                 'DELETE FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
@@ -1593,6 +1593,15 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         }
 
         await client.query('COMMIT');
+
+        // 事务已提交，再清理磁盘文件
+        for (const filePath of filesToRemove) {
+            try {
+                fs.unlinkSync(filePath);
+            } catch (e) {
+                logger.warn(`删除附件文件失败: ${filePath}`);
+            }
+        }
 
         const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
         logger.info(`用户 ${req.user.username} 修改了成果 ID ${id}${resubmitted ? '（已驳回，修改后重新提交审核）' : ''} (IP: ${clientIp})`);
@@ -1638,11 +1647,17 @@ router.delete('/:id/attachments/:attachmentId', verifyToken, async (req, res) =>
         if (attRes.rows.length === 0) return res.status(404).json({ message: '未找到该附件' });
 
         const attachment = attRes.rows[0];
+        // 先删记录，再删文件：文件删失败最多留一个孤立文件，不会出现记录指向不存在的文件
+        await db.query('DELETE FROM achievement_attachments WHERE id = $1', [attachmentId]);
+
         const filePath = findFile(attachment.file_path);
         if (filePath) {
-            try { fs.unlinkSync(filePath); } catch (e) {}
+            try {
+                fs.unlinkSync(filePath);
+            } catch (e) {
+                logger.warn(`删除附件文件失败: ${filePath}`);
+            }
         }
-        await db.query('DELETE FROM achievement_attachments WHERE id = $1', [attachmentId]);
 
         const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
         logger.info(`用户 ${req.user.username} 删除了成果 ID ${id} 的附件 ${attachmentId} (IP: ${clientIp})`);
