@@ -259,7 +259,16 @@ CREATE TABLE IF NOT EXISTS notification_attachments (
 CREATE INDEX IF NOT EXISTS idx_achievements_user ON achievements(user_id);
 CREATE INDEX IF NOT EXISTS idx_achievements_type ON achievements(type);
 CREATE INDEX IF NOT EXISTS idx_achievements_status ON achievements(status);
-CREATE INDEX IF NOT EXISTS idx_achievements_assigned_depts ON achievements USING GIN (assigned_departments);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_username ON audit_logs(username);
-CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
+
+-- 19. 成果审核历史表（驳回 / 通过 / 重新提交的过程留痕）
+CREATE TABLE IF NOT EXISTS achievement_audit_history (
+    id SERIAL PRIMARY KEY,
+    achievement_id INTEGER NOT NULL REFERENCES achievements(id) ON DELETE CASCADE,
+    action VARCHAR(20) NOT NULL,
+    comment TEXT,
+    auditor_id INTEGER,
+    auditor_name VARCHAR(100),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_history_achievement ON achievement_audit_history(achievement_id);

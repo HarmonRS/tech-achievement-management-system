@@ -99,6 +99,42 @@ const AchievementFormRenderer = ({ data }) => {
         </Descriptions.Item>
       </Descriptions>
 
+      {(data.audit_history || []).length > 0 && (
+        <>
+          <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>审核记录</Divider>
+          <Table
+            dataSource={data.audit_history}
+            pagination={false}
+            size="small"
+            rowKey="id"
+            columns={[
+              {
+                title: '时间',
+                dataIndex: 'created_at',
+                width: 180,
+                render: (value) => (value ? new Date(value).toLocaleString() : '-')
+              },
+              {
+                title: '动作',
+                dataIndex: 'action',
+                width: 100,
+                render: (action) => {
+                  const actionMap = {
+                    approved: { color: 'green', text: '审核通过' },
+                    rejected: { color: 'red', text: '驳回' },
+                    resubmitted: { color: 'gold', text: '重新提交' }
+                  };
+                  const meta = actionMap[action] || { color: 'default', text: action };
+                  return <Tag color={meta.color}>{meta.text}</Tag>;
+                }
+              },
+              { title: '操作人', dataIndex: 'auditor_name', width: 120, render: (value) => value || '-' },
+              { title: '审核意见', dataIndex: 'comment', render: (value) => value || '-' }
+            ]}
+          />
+        </>
+      )}
+
       {(data.contributors || []).length > 0 && (
         <>
           <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>完成人列表</Divider>

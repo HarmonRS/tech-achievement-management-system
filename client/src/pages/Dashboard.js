@@ -207,8 +207,11 @@ const Dashboard = () => {
       render: (_, record) => (
         <Space>
           <Button size="small" icon={<EyeOutlined />} onClick={() => { setSelectedId(record.id); setDetailsVisible(true); }}>详情</Button>
-          {(user.role === 'super_admin' || (user.role === 'user' && record.status === 'pending' && record.user_id === user.id)) && (
-            <Button size="small" icon={<EditOutlined />} onClick={() => { setSelectedId(record.id); setEditVisible(true); }}>修改</Button>
+          {(user.role === 'super_admin'
+            || (record.user_id === user.id && ['pending', 'rejected'].includes(record.status))) && (
+            <Button size="small" icon={<EditOutlined />} onClick={() => { setSelectedId(record.id); setEditVisible(true); }}>
+              {record.status === 'rejected' ? '修改重提' : '修改'}
+            </Button>
           )}
           {(user.role === 'super_admin' || (user.role === 'admin' && record.status === 'rejected') || (user.role === 'user' && record.status === 'pending' && record.user_id === user.id)) && (
             <Popconfirm title="确定删除吗？" onConfirm={() => handleDelete(record.id)}>

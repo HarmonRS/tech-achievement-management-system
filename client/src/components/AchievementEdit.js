@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Modal, Form, Input, DatePicker, InputNumber, message, Spin, Divider, Space, Checkbox, Button, Select, Alert } from 'antd';
-import { PlusOutlined, MinusCircleOutlined } from '@ant-design/icons';
+import { Modal, Form, Input, DatePicker, InputNumber, message, Spin, Divider, Space, Checkbox, Button, Select, Alert, Upload } from 'antd';
+import { PlusOutlined, MinusCircleOutlined, UploadOutlined, DeleteOutlined } from '@ant-design/icons';
 import axios from 'axios';
 import dayjs from 'dayjs';
 import API_BASE_URL from '../config';
@@ -22,6 +22,9 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
+  const [existingAttachments, setExistingAttachments] = useState([]);
+  const [removedAttachmentIds, setRemovedAttachmentIds] = useState([]);
+  const [newFileList, setNewFileList] = useState([]);
   const [dicts, setDicts] = useState({
     organizations: [],
     'award-types': [],
@@ -60,6 +63,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
       });
       const achievement = response.data;
       setData(achievement);
+      setExistingAttachments(achievement.attachments || []);
       
       // 处理日期字段
       const formData = { 
@@ -94,10 +98,18 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
 
   useEffect(() => {
     if (open && id) {
+      setRemovedAttachmentIds([]);
+      setNewFileList([]);
       fetchDetails();
       fetchDicts();
     }
   }, [open, id, fetchDetails, fetchDicts]);
+
+  // 编辑页删除附件：先标记，保存时统一提交给后端删除
+  const handleRemoveAttachment = (attachmentId) => {
+    setExistingAttachments(prev => prev.filter(att => att.id !== attachmentId));
+    setRemovedAttachmentIds(prev => (prev.includes(attachmentId) ? prev : [...prev, attachmentId]));
+  };
 
   const handleOk = async () => {
     try {
@@ -159,16 +171,27 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         }
       });
 
-      await axios.put(`${API_BASE_URL}/api/achievements/${id}`, {
-        name,
-        contributors: finalContributors,
-        achievement_date: achievement_date ? achievement_date.format('YYYY-MM-DD') : null,
-        remarks,
-        details
-      }, {
+      // 改用 FormData 提交，便于同时携带新增附件
+      const formData = new FormData();
+      formData.append('name', name || '');
+      formData.append('contributors', JSON.stringify(finalContributors));
+      if (achievement_date) {
+        formData.append('achievement_date', achievement_date.format('YYYY-MM-DD'));
+      }
+      formData.append('remarks', remarks == null ? '' : remarks);
+      formData.append('details', JSON.stringify(details));
+      formData.append('removed_attachment_ids', JSON.stringify(removedAttachmentIds));
+      newFileList.forEach(item => {
+        const file = item.originFileObj || item;
+        if (file) formData.append('attachments', file);
+      });
+
+      await axios.put(`${API_BASE_URL}/api/achievements/${id}`, formData, {
         headers: { Authorization: `Bearer ${token}` }
       });
-      message.success('修改成功');
+
+      const wasRejected = data && data.status === 'rejected';
+      message.success(wasRejected ? '已修改并重新提交审核' : '修改成功');
       onSave();
       onClose();
     } catch (error) {
@@ -486,19 +509,74 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
     }
   };
 
+  const isRejected = !!(data && data.status === 'rejected');
+
   return (
     <Modal
-      title="修改成果信息"
+      title={isRejected ? '修改成果信息（保存后重新提交审核）' : '修改成果信息'}
       open={open}
       onOk={handleOk}
       onCancel={onClose}
+      okText={isRejected ? '保存并重新提交' : '保存'}
       width={700}
       destroyOnClose
     >
       <Spin spinning={loading}>
+        {isRejected && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message="该成果已被驳回，修改保存后将重新进入待审核"
+            description={data.audit_comment ? `驳回意见：${data.audit_comment}` : '审核人未填写驳回意见'}
+          />
+        )}
         <Form form={form} layout="vertical">
           {renderFields()}
         </Form>
+
+        <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>
+          附件
+        </Divider>
+        <Space direction="vertical" style={{ width: '100%' }} size="small">
+          {existingAttachments.length === 0 && (
+            <span style={{ color: '#999' }}>暂无附件</span>
+          )}
+          {existingAttachments.map(att => (
+            <Space key={att.id}>
+              <Button
+                type="link"
+                style={{ padding: 0 }}
+                onClick={() => {
+                  const token = localStorage.getItem('token');
+                  window.open(`${API_BASE_URL}/api/achievements/attachments/${att.id}/download?token=${token}`, '_blank');
+                }}
+              >
+                {att.file_name}
+              </Button>
+              <Button
+                type="link"
+                size="small"
+                danger
+                icon={<DeleteOutlined />}
+                onClick={() => handleRemoveAttachment(att.id)}
+              >
+                删除
+              </Button>
+            </Space>
+          ))}
+          <Upload
+            multiple
+            fileList={newFileList}
+            beforeUpload={() => false}
+            onChange={({ fileList }) => setNewFileList(fileList)}
+          >
+            <Button icon={<UploadOutlined />}>新增附件</Button>
+          </Upload>
+          <span style={{ color: '#999', fontSize: 12 }}>
+            单个文件不超过 50MB，单次最多 20 个；删除的附件在保存后生效。
+          </span>
+        </Space>
       </Spin>
     </Modal>
   );
