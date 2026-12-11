@@ -1,0 +1,39 @@
+# 依赖
+node_modules/
+client/node_modules/
+server/node_modules/
+server/server/node_modules/
+
+# 构建产物（nginx 直接读 client/build，不入库）
+client/build/
+client/build_before_*/
+client/build_tmp/
+dist/
+
+# 运行数据
+server/uploads/
+server/logs/
+
+# 环境配置（含明文口令与第三方 Key）
+.env
+.env.*
+!.env.example
+server/.env
+!server/.env.example
+client/.env
+client/.env.*
+
+# 本地缓存
+client/.npm-cache/
+
+# 编辑器与系统文件
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地临时与备份
+*.bak
+*.bak_*
+backup_*/
+_release/
+配置包/
