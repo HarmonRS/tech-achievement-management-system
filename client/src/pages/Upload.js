@@ -475,8 +475,8 @@ const UploadPage = () => {
       case 'monograph':
         return (
           <>
-            <Form.Item name="publisher" label="出版社"><Input /></Form.Item>
-            <Form.Item name="isbn" label="ISBN"><Input /></Form.Item>
+            <Form.Item name="publisher" label="出版社" rules={[{ required: true, message: '请填写出版社' }]}><Input /></Form.Item>
+            <Form.Item name="isbn" label="ISBN" rules={[{ required: true, message: '请填写 ISBN' }]}><Input /></Form.Item>
           </>
         );
       case 'report':

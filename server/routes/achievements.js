@@ -458,6 +458,15 @@ router.post('/', verifyToken, (req, res, next) => {
         }
     }
 
+    if (type === 'monograph') {
+        const publisher = String(parsedDetails.publisher || '').trim();
+        const isbn = String(parsedDetails.isbn || '').trim();
+        if (!publisher || !isbn) {
+            cleanupUploadedFiles(req.files || []);
+            return res.status(400).json({ message: '专著类成果需填写出版社和 ISBN' });
+        }
+    }
+
     const contributorKeySet = new Set();
     for (const c of parsedContributors) {
         const name = String(c.name || '').trim();
@@ -1448,6 +1457,16 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         }
 
         const type = achievement.type;
+
+        if (type === 'monograph') {
+            const publisher = String(parsedDetails.publisher || '').trim();
+            const isbn = String(parsedDetails.isbn || '').trim();
+            if (!publisher || !isbn) {
+                await client.query('ROLLBACK');
+                cleanupUploadedFiles(files);
+                return res.status(400).json({ message: '专著类成果需填写出版社和 ISBN' });
+            }
+        }
 
         let updateQuery = '';
         let params = [];
