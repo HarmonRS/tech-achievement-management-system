@@ -47,6 +47,15 @@ const AchievementFormRenderer = ({ data }) => {
       const dd = String(value.getDate()).padStart(2, '0');
       return `${value.getFullYear()}-${mm}-${dd}`;
     }
+    // 兼容旧接口返回的 UTC 时间串（如 2023-08-03T16:00:00.000Z 实际是本地 8 月 4 日）
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) {
+      const date = new Date(value);
+      if (!Number.isNaN(date.getTime())) {
+        const mm = String(date.getMonth() + 1).padStart(2, '0');
+        const dd = String(date.getDate()).padStart(2, '0');
+        return `${date.getFullYear()}-${mm}-${dd}`;
+      }
+    }
     return value.toString();
   };
 
