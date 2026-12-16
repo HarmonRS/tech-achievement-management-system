@@ -131,7 +131,8 @@ const AchievementFormRenderer = ({ data }) => {
                   const actionMap = {
                     approved: { color: 'green', text: '审核通过' },
                     rejected: { color: 'red', text: '驳回' },
-                    resubmitted: { color: 'gold', text: '重新提交' }
+                    resubmitted: { color: 'gold', text: '重新提交' },
+                    pending: { color: 'gold', text: '退回待审核' }
                   };
                   const meta = actionMap[action] || { color: 'default', text: action };
                   return <Tag color={meta.color}>{meta.text}</Tag>;
