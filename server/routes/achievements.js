@@ -467,6 +467,11 @@ router.post('/', verifyToken, (req, res, next) => {
         }
     }
 
+    // 论文的发表日期以 achievement_date 为准，同步写入旧的 publish_date 字段（详细表单与导出仍读取该字段）
+    if (type === 'paper' && achievement_date) {
+        parsedDetails.publish_date = achievement_date;
+    }
+
     const contributorKeySet = new Set();
     for (const c of parsedContributors) {
         const name = String(c.name || '').trim();
@@ -1289,6 +1294,10 @@ router.get('/:id', verifyToken, async (req, res) => {
             const detailRes = await db.query(`SELECT * FROM ${detailTable} WHERE achievement_id = $1`, [id]);
             details = detailRes.rows[0] || null;
         }
+        // 历史论文的 publish_date 为空时，用 achievement_date 兜底，避免详细表单显示“无”
+        if (achievement.type === 'paper' && details && !details.publish_date && achievement.achievement_date) {
+            details.publish_date = achievement.achievement_date;
+        }
         const attachmentsRes = await db.query('SELECT * FROM achievement_attachments WHERE achievement_id = $1', [id]);
 
         // 审核记录：保存每一次驳回/通过/重新提交，便于提交人看到历次意见
@@ -1466,6 +1475,10 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
                 cleanupUploadedFiles(files);
                 return res.status(400).json({ message: '专著类成果需填写出版社和 ISBN' });
             }
+        }
+
+        if (type === 'paper' && achievement_date) {
+            parsedDetails.publish_date = achievement_date;
         }
 
         let updateQuery = '';
