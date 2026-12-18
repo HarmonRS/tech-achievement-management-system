@@ -4,7 +4,10 @@ import { PlusOutlined, SearchOutlined, DeleteOutlined, PaperClipOutlined, Downlo
 import { Editor, Toolbar } from '@wangeditor/editor-for-react';
 import '@wangeditor/editor/dist/css/style.css';
 import axios from 'axios';
+import DOMPurify from 'dompurify';
 import API_BASE_URL from '../config';
+import { getStoredUser } from '../utils/auth';
+import { downloadWithAuth } from '../utils/download';
 
 const { Title, Text } = Typography;
 
@@ -47,7 +50,9 @@ const MyEditor = ({ value, onChange }) => {
                 onChange={editor => {
                     const newHtml = editor.getHtml();
                     setHtml(newHtml);
-                    onChange(newHtml);
+                    if (typeof onChange === 'function') {
+                        onChange(newHtml);
+                    }
                 }}
                 mode="default"
                 style={{ height: '300px', overflowY: 'hidden' }}
@@ -67,29 +72,28 @@ const Notifications = () => {
     const [currentNotification, setCurrentNotification] = useState(null);
     const [form] = Form.useForm();
     const [fileList, setFileList] = useState([]);
+    const [submitting, setSubmitting] = useState(false);
 
-    const user = JSON.parse(localStorage.getItem('user') || '{}');
+    const user = getStoredUser() || {};
     const isAdmin = ['super_admin', 'maintainer'].includes(user.role);
 
     useEffect(() => {
-        fetchData();
+        fetchData(pagination.current, pagination.pageSize, keyword);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pagination.current, pagination.pageSize]);
 
-    const fetchData = async () => {
+    const fetchData = async (page = pagination.current, pageSize = pagination.pageSize, searchKeyword = keyword) => {
         setLoading(true);
         try {
-            const token = localStorage.getItem('token');
             const response = await axios.get(`${API_BASE_URL}/api/notifications`, {
-                headers: { Authorization: `Bearer ${token}` },
                 params: {
-                    page: pagination.current,
-                    limit: pagination.pageSize,
-                    keyword
+                    page,
+                    limit: pageSize,
+                    keyword: searchKeyword
                 }
             });
             setData(response.data.list);
-            setPagination({ ...pagination, total: response.data.total });
+            setPagination(prev => ({ ...prev, current: page, pageSize, total: response.data.total }));
         } catch (error) {
             message.error('获取公告列表失败');
         } finally {
@@ -98,8 +102,11 @@ const Notifications = () => {
     };
 
     const handleSearch = () => {
-        setPagination({ ...pagination, current: 1 });
-        fetchData();
+        if (pagination.current !== 1) {
+            setPagination(prev => ({ ...prev, current: 1 }));
+        } else {
+            fetchData(1, pagination.pageSize, keyword);
+        }
     };
 
     const handleAdd = () => {
@@ -136,8 +143,15 @@ const Notifications = () => {
     };
 
     const handleOk = async () => {
+        if (submitting) return;
         try {
             const values = await form.validateFields();
+            const plainText = String(values.content || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, '').trim();
+            if (!plainText) {
+                message.warning('公告内容不能为空');
+                return;
+            }
+            setSubmitting(true);
             const formData = new FormData();
             formData.append('title', values.title);
             formData.append('content', values.content);
@@ -147,10 +161,8 @@ const Notifications = () => {
                 formData.append('files', file.originFileObj || file);
             });
 
-            const token = localStorage.getItem('token');
             await axios.post(`${API_BASE_URL}/api/notifications`, formData, {
                 headers: { 
-                    Authorization: `Bearer ${token}`,
                     'Content-Type': 'multipart/form-data'
                 }
             });
@@ -159,37 +171,19 @@ const Notifications = () => {
             setIsModalVisible(false);
             fetchData();
         } catch (error) {
-            console.error(error);
-            message.error('发布失败');
+            if (error?.errorFields) return;
+            message.error(error.response?.data?.message || '发布失败');
+        } finally {
+            setSubmitting(false);
         }
     };
 
     const handleDownload = async (attachment) => {
         try {
-            const token = localStorage.getItem('token');
-            const response = await axios.get(`${API_BASE_URL}/api/notifications/attachments/${attachment.id}/download`, {
-                headers: { Authorization: `Bearer ${token}` },
-                responseType: 'blob'
-            });
-            
-            const url = window.URL.createObjectURL(new Blob([response.data]));
-            const link = document.createElement('a');
-            link.href = url;
-            
-            // 尝试从 Content-Disposition 获取文件名
-            let filename = attachment.file_name;
-            const contentDisposition = response.headers['content-disposition'];
-            if (contentDisposition) {
-                const filenameMatch = contentDisposition.match(/filename\*=UTF-8''(.+)/);
-                if (filenameMatch && filenameMatch.length === 2) {
-                    filename = decodeURIComponent(filenameMatch[1]);
-                }
-            }
-            
-            link.setAttribute('download', filename);
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
+            await downloadWithAuth(
+                `${API_BASE_URL}/api/notifications/attachments/${attachment.id}/download`,
+                attachment.file_name
+            );
         } catch (error) {
             message.error('下载失败');
         }
@@ -284,6 +278,7 @@ const Notifications = () => {
                 title="发布新公告"
                 open={isModalVisible}
                 onOk={handleOk}
+                confirmLoading={submitting}
                 onCancel={() => setIsModalVisible(false)}
                 width={800}
                 maskClosable={false}
@@ -326,7 +321,9 @@ const Notifications = () => {
                         <div 
                             className="wangeditor-content"
                             style={{ minHeight: 200, fontSize: '16px', lineHeight: '1.8' }}
-                            dangerouslySetInnerHTML={{ __html: currentNotification.content }} 
+                            dangerouslySetInnerHTML={{
+                                __html: DOMPurify.sanitize(currentNotification.content || '')
+                            }} 
                         />
 
                         {currentNotification.attachments && currentNotification.attachments.length > 0 && (

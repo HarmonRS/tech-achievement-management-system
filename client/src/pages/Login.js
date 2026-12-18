@@ -4,6 +4,7 @@ import { UserOutlined, LockOutlined, FileTextOutlined } from '@ant-design/icons'
 import { useNavigate, Link } from 'react-router-dom';
 import axios from 'axios';
 import API_BASE_URL from '../config';
+import { getDefaultHomeRoute } from '../utils/auth';
 
 const Login = () => {
   const [loading, setLoading] = useState(false);
@@ -19,9 +20,8 @@ const Login = () => {
       localStorage.setItem('user', JSON.stringify(user));
       
       message.success('登录成功');
-      navigate('/dashboard');
+      navigate(getDefaultHomeRoute(user?.role), { replace: true });
     } catch (error) {
-      console.error('登录错误详情:', error.response);
       if (error.response?.status === 401) {
         message.error('用户名或密码错误，请重新输入');
       } else {

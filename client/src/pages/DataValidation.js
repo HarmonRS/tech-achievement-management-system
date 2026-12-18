@@ -45,7 +45,7 @@ const DataValidation = () => {
       key: 'name',
       width: 300,
       render: (text, record) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <span style={{ fontWeight: 600 }}>{text}</span>
           <Tag color="blue">{record.type}</Tag>
         </Space>

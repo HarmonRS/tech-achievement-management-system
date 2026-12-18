@@ -13,13 +13,11 @@ const ResetPassword = () => {
   const navigate = useNavigate();
 
   useEffect(() => {
-    let timer;
-    if (countdown > 0) {
-      timer = setInterval(() => {
-        setCountdown((prev) => prev - 1);
-      }, 1000);
-    }
-    return () => clearInterval(timer);
+    if (countdown <= 0) return undefined;
+    const timer = setTimeout(() => {
+      setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearTimeout(timer);
   }, [countdown]);
 
   const sendCode = async () => {

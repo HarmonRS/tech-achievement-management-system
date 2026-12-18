@@ -15,12 +15,14 @@ const Audit = () => {
   const [keyword, setKeyword] = useState('');
   const [dateRange, setDateRange] = useState(null);
   const [filterType, setFilterType] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
   const [form] = Form.useForm();
+  const auditStatus = Form.useWatch('status', form);
 
   useEffect(() => {
     fetchData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterType]);
+  }, [filterType, dateRange]);
 
   const fetchData = async () => {
     setLoading(true);
@@ -51,11 +53,10 @@ const Audit = () => {
   };
 
   const submitAudit = async (values) => {
+    if (submitting || !currentRecord) return;
+    setSubmitting(true);
     try {
-      const token = localStorage.getItem('token');
-      await axios.post(`${API_BASE_URL}/api/achievements/audit/${currentRecord.id}`, values, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      await axios.post(`${API_BASE_URL}/api/achievements/audit/${currentRecord.id}`, values);
       message.success('审核提交成功');
       setIsModalVisible(false);
       form.resetFields();
@@ -63,6 +64,8 @@ const Audit = () => {
     } catch (error) {
       const errorMsg = error.response?.data?.message || '审核提交失败';
       message.error(errorMsg);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -95,7 +98,7 @@ const Audit = () => {
         const dateLabel = dateLabels[record.type] || '成果时间';
         
         return (
-          <Space direction="vertical" size={0}>
+          <Space orientation="vertical" size={0}>
             <b>{text}</b>
             <small style={{ color: '#888' }}>
               {dateLabel}: {record.achievement_date
@@ -113,7 +116,7 @@ const Audit = () => {
       key: 'submitter',
       width: 150,
       render: (_, record) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <span><UserOutlined style={{ marginRight: 4 }} />{record.submitter_name || '未知'}</span>
           <small style={{ color: '#888' }}>{record.username}</small>
         </Space>
@@ -227,11 +230,12 @@ const Audit = () => {
         title="成果审核"
         open={isModalVisible}
         onOk={() => form.submit()}
+        confirmLoading={submitting}
         onCancel={() => {
           setIsModalVisible(false);
           form.resetFields();
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} onFinish={submitAudit} layout="vertical">
           <Form.Item name="status" label="审核结果" rules={[{ required: true, message: '请选择审核结果' }]}>
@@ -240,8 +244,16 @@ const Audit = () => {
               <Radio.Button value="rejected">不通过</Radio.Button>
             </Radio.Group>
           </Form.Item>
-          <Form.Item name="audit_comment" label="审核意见">
-            <Input.TextArea rows={4} placeholder="请输入审核意见..." />
+          <Form.Item
+            name="audit_comment"
+            label="审核意见"
+            rules={
+              auditStatus === 'rejected'
+                ? [{ required: true, whitespace: true, message: '驳回时请填写审核意见，方便提交人修改' }]
+                : []
+            }
+          >
+            <Input.TextArea rows={4} placeholder={auditStatus === 'rejected' ? '请填写驳回原因及修改建议...' : '请输入审核意见...'} />
           </Form.Item>
         </Form>
       </Modal>

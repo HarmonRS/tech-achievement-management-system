@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Row, Col, Card, Statistic, Table, Tag, Space, Button, message, Popconfirm, Select, Input, DatePicker, Tabs, Modal, Progress } from 'antd';
 import { FileTextOutlined, CheckCircleOutlined, ClockCircleOutlined, CloseCircleOutlined, EyeOutlined, DeleteOutlined, EditOutlined, SearchOutlined, UserOutlined, GlobalOutlined, UserSwitchOutlined, PictureOutlined } from '@ant-design/icons';
 import axios from 'axios';
@@ -6,6 +6,8 @@ import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import html2canvas from 'html2canvas';
 import API_BASE_URL from '../config';
+import { getStoredUser } from '../utils/auth';
+import { downloadWithAuth } from '../utils/download';
 import AchievementDetails from '../components/AchievementDetails';
 import AchievementEdit from '../components/AchievementEdit';
 import AchievementFormRenderer from '../components/AchievementFormRenderer';
@@ -28,12 +30,22 @@ const Dashboard = () => {
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0 });
   const [batchCurrentData, setBatchCurrentData] = useState(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportingZip, setExportingZip] = useState(false);
+  const isMountedRef = useRef(true);
 
-  const user = JSON.parse(localStorage.getItem('user') || '{}');
+  const user = getStoredUser() || {};
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    fetchPendingUsers();
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     fetchDashboardData();
-    fetchPendingUsers();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterType, filterStatus, activeTab]);
 
@@ -127,7 +139,7 @@ const Dashboard = () => {
         const dateLabel = dateLabels[record.type] || '成果时间';
         
         return (
-          <Space direction="vertical" size={0}>
+          <Space orientation="vertical" size={0}>
             <span style={{ fontSize: '16px', fontWeight: 600, wordBreak: 'break-all', whiteSpace: 'normal' }}>{text}</span>
             <span style={{ color: '#888', fontSize: '12px' }}>
               {dateLabel}: {record.achievement_date
@@ -145,7 +157,7 @@ const Dashboard = () => {
       key: 'submitter',
       width: 150,
       render: (_, record) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <span><UserOutlined style={{ marginRight: 4 }} />{record.submitter_name || '未知'}</span>
           <small style={{ color: '#888' }}>{record.username}</small>
         </Space>
@@ -236,30 +248,52 @@ const Dashboard = () => {
     }
   };
 
-  const handleExportCsv = () => {
-    const token = localStorage.getItem('token');
-    const params = new URLSearchParams({
-      token: token,
-      type: filterType || '',
-      status: filterStatus || '',
-      keyword: keyword || '',
-      startDate: dateRange && dateRange[0] ? dateRange[0].format('YYYY-MM-DD') : '',
-      endDate: dateRange && dateRange[1] ? dateRange[1].format('YYYY-MM-DD') : ''
-    });
-    window.open(`${API_BASE_URL}/api/achievements/export/csv?${params.toString()}`, '_blank');
+  const buildExportParams = () => {
+    const params = {
+      type: filterType || undefined,
+      status: filterStatus || undefined,
+      keyword: keyword || undefined,
+      startDate: dateRange && dateRange[0] ? dateRange[0].format('YYYY-MM-DD') : undefined,
+      endDate: dateRange && dateRange[1] ? dateRange[1].format('YYYY-MM-DD') : undefined
+    };
+    if (activeTab === 'my') {
+      params.scope = 'my';
+    } else if (activeTab === 'public') {
+      params.status = 'approved';
+    }
+    return params;
   };
 
-  const handleExportZip = () => {
-    const token = localStorage.getItem('token');
-    const params = new URLSearchParams({
-      token: token,
-      type: filterType || '',
-      status: filterStatus || '',
-      keyword: keyword || '',
-      startDate: dateRange && dateRange[0] ? dateRange[0].format('YYYY-MM-DD') : '',
-      endDate: dateRange && dateRange[1] ? dateRange[1].format('YYYY-MM-DD') : ''
-    });
-    window.open(`${API_BASE_URL}/api/achievements/export/zip?${params.toString()}`, '_blank');
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      await downloadWithAuth(
+        `${API_BASE_URL}/api/achievements/export/csv`,
+        `成果导出_${new Date().toISOString().slice(0, 10)}.csv`,
+        buildExportParams()
+      );
+    } catch (error) {
+      message.error('导出 CSV 失败');
+    } finally {
+      setExportingCsv(false);
+    }
+  };
+
+  const handleExportZip = async () => {
+    if (exportingZip) return;
+    setExportingZip(true);
+    try {
+      await downloadWithAuth(
+        `${API_BASE_URL}/api/achievements/export/zip`,
+        `成果附件_${new Date().toISOString().slice(0, 10)}.zip`,
+        buildExportParams()
+      );
+    } catch (error) {
+      message.error('导出附件失败');
+    } finally {
+      setExportingZip(false);
+    }
   };
 
   const handleBatchDownloadForms = async () => {
@@ -275,6 +309,7 @@ const Dashboard = () => {
 
     try {
       for (let i = 0; i < recentData.length; i++) {
+        if (!isMountedRef.current) return;
         const item = recentData[i];
         setBatchProgress({ current: i + 1, total: recentData.length });
         
@@ -340,7 +375,7 @@ const Dashboard = () => {
         <div style={{ textAlign: 'center', padding: '20px' }}>
           <Progress 
             type="circle" 
-            percent={Math.round((batchProgress.current / batchProgress.total) * 100)} 
+            percent={batchProgress.total > 0 ? Math.round((batchProgress.current / batchProgress.total) * 100) : 0} 
             format={() => `${batchProgress.current} / ${batchProgress.total}`}
           />
           <div style={{ marginTop: 20, color: '#666' }}>
@@ -372,12 +407,12 @@ const Dashboard = () => {
               </div>
               <div style={{ fontSize: '14px', color: '#666' }}>生成时间：{new Date().toLocaleString()}</div>
             </div>
-            <AchievementFormRenderer data={batchCurrentData} />
+            <AchievementFormRenderer data={batchCurrentData} containerId="batch-achievement-detail-content" />
           </>
         )}
       </div>
 
-      <Card style={{ marginBottom: 24 }} bodyStyle={{ padding: '20px' }}>
+      <Card style={{ marginBottom: 24 }} styles={{ body: { padding: '20px' } }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', justifyContent: 'space-between', alignItems: 'center' }}>
           <Space wrap size="middle" style={{ flex: 1 }}>
             <Input 
@@ -403,7 +438,14 @@ const Dashboard = () => {
               <Select.Option value="software">软著</Select.Option>
               <Select.Option value="forest_seed">林木良种</Select.Option>
             </Select>
-            <Select placeholder="按状态" style={{ width: 120 }} allowClear onChange={setFilterStatus}>
+            <Select
+              placeholder={activeTab === 'public' ? '公示仅已通过' : '按状态'}
+              style={{ width: 130 }}
+              allowClear
+              disabled={activeTab === 'public'}
+              value={activeTab === 'public' ? 'approved' : filterStatus}
+              onChange={setFilterStatus}
+            >
               <Select.Option value="pending">待审核</Select.Option>
               <Select.Option value="approved">已通过</Select.Option>
               <Select.Option value="rejected">已驳回</Select.Option>
@@ -415,8 +457,8 @@ const Dashboard = () => {
             <Button icon={<PictureOutlined />} onClick={handleBatchDownloadForms} loading={batchLoading}>批量下载表单</Button>
             {user.role === 'super_admin' && (
               <>
-                <Button icon={<FileTextOutlined />} onClick={handleExportCsv}>导出CSV</Button>
-                <Button danger icon={<FileTextOutlined />} onClick={handleExportZip}>导出附件</Button>
+                <Button icon={<FileTextOutlined />} onClick={handleExportCsv} loading={exportingCsv}>导出CSV</Button>
+                <Button danger icon={<FileTextOutlined />} onClick={handleExportZip} loading={exportingZip}>导出附件</Button>
               </>
             )}
           </Space>
@@ -425,12 +467,12 @@ const Dashboard = () => {
 
       <Row gutter={16}>
         <Col span={6}><Card><Statistic title="总成果数" value={stats.total} prefix={<FileTextOutlined />} /></Card></Col>
-        <Col span={6}><Card><Statistic title="待审核" value={stats.pending} valueStyle={{ color: '#faad14' }} prefix={<ClockCircleOutlined />} /></Card></Col>
-        <Col span={6}><Card><Statistic title="已通过" value={stats.approved} valueStyle={{ color: '#52c41a' }} prefix={<CheckCircleOutlined />} /></Card></Col>
-        <Col span={6}><Card><Statistic title="已驳回" value={stats.rejected} valueStyle={{ color: '#f5222d' }} prefix={<CloseCircleOutlined />} /></Card></Col>
+        <Col span={6}><Card><Statistic title="待审核" value={stats.pending} styles={{ content: { color: '#faad14' } }} prefix={<ClockCircleOutlined />} /></Card></Col>
+        <Col span={6}><Card><Statistic title="已通过" value={stats.approved} styles={{ content: { color: '#52c41a' } }} prefix={<CheckCircleOutlined />} /></Card></Col>
+        <Col span={6}><Card><Statistic title="已驳回" value={stats.rejected} styles={{ content: { color: '#f5222d' } }} prefix={<CloseCircleOutlined />} /></Card></Col>
       </Row>
 
-      <Card style={{ marginTop: 24 }} bodyStyle={{ padding: '24px' }}>
+      <Card style={{ marginTop: 24 }} styles={{ body: { padding: '24px' } }}>
         <Tabs 
           type="card"
           activeKey={activeTab} 

@@ -1,29 +1,30 @@
 import React from 'react';
-import { Descriptions, Tag, Space, Divider, Table, Button } from 'antd';
+import { Descriptions, Tag, Space, Divider, Table, Button, message } from 'antd';
 import { DownloadOutlined } from '@ant-design/icons';
 import API_BASE_URL from '../config';
-import { 
-  achievementTypes, 
-  fieldLabels, 
-  nameLabels, 
-  dateLabels 
+import { downloadWithAuth } from '../utils/download';
+import {
+  achievementTypes,
+  fieldLabels,
+  nameLabels,
+  dateLabels
 } from '../constants/achievements';
 
-const AchievementFormRenderer = ({ data }) => {
+const AchievementFormRenderer = ({ data, containerId = 'achievement-detail-content' }) => {
   if (!data) return null;
 
   const contributorColumns = [
-    { 
-      title: '排名', 
-      dataIndex: 'ranking', 
+    {
+      title: '排名',
+      dataIndex: 'ranking',
       key: 'ranking',
       render: (ranking) => ranking || '-'
     },
     { title: '姓名', dataIndex: 'name', key: 'name' },
     { title: '手机号', dataIndex: 'phone', key: 'phone' },
-    { 
-      title: '角色', 
-      dataIndex: 'role', 
+    {
+      title: '角色',
+      dataIndex: 'role',
       key: 'role',
       render: (role, record) => (
         <Space>
@@ -60,9 +61,9 @@ const AchievementFormRenderer = ({ data }) => {
   };
 
   return (
-    <div id="achievement-detail-content">
+    <div id={containerId}>
       <Descriptions title="基础信息" bordered column={2}>
-        <Descriptions.Item label={nameLabels[data.type] || "成果名称"} span={2}>{data.name}</Descriptions.Item>
+        <Descriptions.Item label={nameLabels[data.type] || '成果名称'} span={2}>{data.name}</Descriptions.Item>
         <Descriptions.Item label="归属部门" span={2}>
           <Space size={[0, 4]} wrap>
             {(data.assigned_departments || []).map(dept => (
@@ -70,7 +71,7 @@ const AchievementFormRenderer = ({ data }) => {
             ))}
           </Space>
         </Descriptions.Item>
-        <Descriptions.Item label={dateLabels[data.type] || "成果时间"}>
+        <Descriptions.Item label={dateLabels[data.type] || '成果时间'}>
           {data.achievement_date
             ? (data.type === 'forest_seed'
               ? String(new Date(data.achievement_date).getFullYear())
@@ -88,16 +89,22 @@ const AchievementFormRenderer = ({ data }) => {
         <Descriptions.Item label="备注" span={2}>{data.remarks || '无'}</Descriptions.Item>
         <Descriptions.Item label="附件列表" span={2}>
           {data.attachments && data.attachments.length > 0 ? (
-            <Space direction="vertical">
+            <Space orientation="vertical">
               {data.attachments.map(file => (
-                <Button 
-                  key={file.id} 
-                  type="link" 
+                <Button
+                  key={file.id}
+                  type="link"
                   icon={<DownloadOutlined />}
                   style={{ padding: 0, height: 'auto' }}
-                  onClick={() => {
-                    const token = localStorage.getItem('token');
-                    window.open(`${API_BASE_URL}/api/achievements/attachments/${file.id}/download?token=${token}`, '_blank');
+                  onClick={async () => {
+                    try {
+                      await downloadWithAuth(
+                        `${API_BASE_URL}/api/achievements/attachments/${file.id}/download`,
+                        file.file_name
+                      );
+                    } catch (err) {
+                      message.error('附件下载失败');
+                    }
                   }}
                 >
                   {file.file_name}
@@ -148,18 +155,18 @@ const AchievementFormRenderer = ({ data }) => {
       {(data.contributors || []).length > 0 && (
         <>
           <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>完成人列表</Divider>
-          <Table 
-            dataSource={data.contributors || []} 
-            columns={contributorColumns} 
-            pagination={false} 
+          <Table
+            dataSource={data.contributors || []}
+            columns={contributorColumns}
+            pagination={false}
             size="small"
             rowKey={(record, index) => index}
           />
         </>
       )}
-      
+
       <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>详细表单内容</Divider>
-      
+
       <Descriptions bordered column={2}>
         {Object.entries(data.details || {}).map(([key, value]) => {
           if (key === 'id' || key === 'achievement_id' || key === 'approver_id') return null;

@@ -4,6 +4,7 @@ import { PlusOutlined, MinusCircleOutlined, UploadOutlined, DeleteOutlined } fro
 import axios from 'axios';
 import dayjs from 'dayjs';
 import API_BASE_URL from '../config';
+import { downloadWithAuth } from '../utils/download';
 import UserSearchSelect from './UserSearchSelect';
 import { 
   nameLabels, 
@@ -21,10 +22,12 @@ const { Option } = Select;
 const AchievementEdit = ({ id, open, onClose, onSave }) => {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [data, setData] = useState(null);
   const [existingAttachments, setExistingAttachments] = useState([]);
   const [removedAttachmentIds, setRemovedAttachmentIds] = useState([]);
   const [newFileList, setNewFileList] = useState([]);
+  const [customFields, setCustomFields] = useState({});
   const [dicts, setDicts] = useState({
     organizations: [],
     'award-types': [],
@@ -37,30 +40,26 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
 
   const fetchDicts = useCallback(async () => {
     const types = ['organizations', 'award-types', 'award-levels', 'paper-types', 'standard-types', 'project-categories', 'forest-seed-abbrs'];
-    const token = localStorage.getItem('token');
     try {
       const results = await Promise.all(
-        types.map(t => axios.get(`${API_BASE_URL}/api/dictionaries/${t}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        }))
+        types.map(t => axios.get(`${API_BASE_URL}/api/dictionaries/${t}`))
       );
       const newDicts = {};
       types.forEach((t, index) => {
         newDicts[t] = results[index].data;
       });
       setDicts(newDicts);
+      return newDicts;
     } catch (error) {
       console.error('获取字典失败', error);
+      return null;
     }
   }, []);
 
-  const fetchDetails = useCallback(async () => {
+  const fetchDetails = useCallback(async (loadedDicts) => {
     setLoading(true);
     try {
-      const token = localStorage.getItem('token');
-      const response = await axios.get(`${API_BASE_URL}/api/achievements/${id}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      const response = await axios.get(`${API_BASE_URL}/api/achievements/${id}`);
       const achievement = response.data;
       setData(achievement);
       setExistingAttachments(achievement.attachments || []);
@@ -72,6 +71,19 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         achievement_date: achievement.achievement_date ? dayjs(achievement.achievement_date) : null,
         remarks: achievement.remarks
       };
+
+      // 对支持“其他”自定义输入的单位类字段做回显适配
+      const orgNames = new Set((loadedDicts?.organizations || []).map(d => d.name));
+      const nextCustom = {};
+      ['first_unit', 'assignee', 'owner_unit', 'applicant'].forEach((fieldName) => {
+        const val = formData[fieldName];
+        if (val && val !== '无' && val !== '待定' && orgNames.size > 0 && !orgNames.has(val)) {
+          nextCustom[fieldName] = true;
+          formData[fieldName] = '__OTHER__';
+          formData[`${fieldName}_custom`] = val;
+        }
+      });
+      setCustomFields(nextCustom);
 
       // 报告类：把已保存的签批院领导回填到选择框（UserSearchSelect 的值为 JSON 字符串）
       if (achievement.type === 'report') {
@@ -111,13 +123,18 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
 
   useEffect(() => {
     if (open && id) {
+      setData(null);
+      setCustomFields({});
       setRemovedAttachmentIds([]);
       setNewFileList([]);
       setExistingAttachments([]);
-      fetchDetails();
-      fetchDicts();
+      fetchDicts().then((loadedDicts) => fetchDetails(loadedDicts));
+    } else if (!open) {
+      setData(null);
+      setCustomFields({});
+      form.resetFields();
     }
-  }, [open, id, fetchDetails, fetchDicts]);
+  }, [open, id, fetchDetails, fetchDicts, form]);
 
   // 编辑页删除附件：先标记，保存时统一提交给后端删除
   const handleRemoveAttachment = (attachmentId) => {
@@ -126,8 +143,26 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
   };
 
   const handleOk = async () => {
+    if (submitting || !data) return;
     try {
       const values = await form.validateFields();
+
+      if (existingAttachments.length + newFileList.length === 0) {
+        message.error('请至少保留或上传 1 个附件');
+        return;
+      }
+
+      if (newFileList.length > 20) {
+        message.error('单次最多上传 20 个新附件');
+        return;
+      }
+      for (const item of newFileList) {
+        const f = item.originFileObj || item;
+        if (f && f.size > 50 * 1024 * 1024) {
+          message.error(`附件 "${f.name}" 超过 50MB 限制`);
+          return;
+        }
+      }
 
       // 前端去重校验
       const contributors = values.contributors || [];
@@ -160,8 +195,6 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         }
       }
 
-      const token = localStorage.getItem('token');
-
       const finalContributors = (values.contributors || []).map(c => {
         const u = c.user ? JSON.parse(c.user) : {};
         return { 
@@ -173,7 +206,19 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         };
       }).filter(c => c.name);
 
-      const { name, achievement_date, remarks, contributors: _ignoredContributors, approver, ...details } = values;
+      const { name, achievement_date, remarks, contributors: _ignoredContributors, approver, ...rawDetails } = values;
+
+      // 解析“其他”自定义输入字段
+      const details = { ...rawDetails };
+      Object.keys(details).forEach((key) => {
+        if (key.endsWith('_custom')) {
+          const baseKey = key.slice(0, -'_custom'.length);
+          if (details[baseKey] === '__OTHER__') {
+            details[baseKey] = String(details[key] || '').trim();
+          }
+          delete details[key];
+        }
+      });
 
       // dayjs 对象统一转成 YYYY-MM-DD；多选（数组）统一用、连接
       Object.keys(details).forEach(key => {
@@ -211,20 +256,53 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         if (file) formData.append('attachments', file);
       });
 
-      await axios.put(`${API_BASE_URL}/api/achievements/${id}`, formData, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      setSubmitting(true);
+      await axios.put(`${API_BASE_URL}/api/achievements/${id}`, formData);
 
       const wasRejected = data && data.status === 'rejected';
       message.success(wasRejected ? '已修改并重新提交审核' : '修改成功');
       onSave();
       onClose();
     } catch (error) {
-      if (error.response) {
-        message.error(error.response.data.message || '修改失败');
-      }
+      if (error?.errorFields) return;
+      message.error(error.response?.data?.message || error.message || '修改失败，请检查网络或重试');
+    } finally {
+      setSubmitting(false);
     }
   };
+
+  const renderOrgSelectWithCustom = (fieldName, label, placeholder, required = true) => (
+    <>
+      <Form.Item name={fieldName} label={label} rules={required ? [{ required: true, message: `请选择${label}` }] : []}>
+        <Select
+          placeholder={placeholder}
+          showSearch
+          allowClear={!required}
+          onChange={(val) => {
+            setCustomFields(prev => ({ ...prev, [fieldName]: val === '__OTHER__' }));
+            if (val !== '__OTHER__') {
+              form.setFieldValue(`${fieldName}_custom`, undefined);
+            }
+          }}
+        >
+          <Select.Option value="无">无</Select.Option>
+          {dicts['organizations'].filter(d => d.name !== '待定').map(d => (
+            <Select.Option key={d.id} value={d.name}>{d.name}</Select.Option>
+          ))}
+          <Select.Option value="__OTHER__">其他（手动填写）</Select.Option>
+        </Select>
+      </Form.Item>
+      {customFields[fieldName] && (
+        <Form.Item
+          name={`${fieldName}_custom`}
+          label={`自定义${label}`}
+          rules={[{ required: true, whitespace: true, message: `请填写${label}` }]}
+        >
+          <Input placeholder={`请输入${label}`} />
+        </Form.Item>
+      )}
+    </>
+  );
 
   const renderFields = () => {
     if (!data) return null;
@@ -346,7 +424,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
           label={dateLabels[type] || "成果时间"} 
           rules={[{ required: true }]}
         >
-          <DatePicker style={{ width: '100%' }} />
+          <DatePicker picker={type === 'forest_seed' ? 'year' : 'date'} style={{ width: '100%' }} />
         </Form.Item>
         {type !== 'forest_seed' && (
           <Form.Item name="remarks" label="备注"><Input.TextArea rows={3} /></Form.Item>
@@ -359,11 +437,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         return (
           <>
             {commonFields}
-            <Form.Item name="first_unit" label="第一完成单位" rules={[{ required: true }]}>
-              <Select placeholder="请选择第一完成单位" showSearch>
-                {dicts['organizations'].filter(d => d.name !== '待定').map(d => <Select.Option key={d.id} value={d.name}>{d.name}</Select.Option>)}
-              </Select>
-            </Form.Item>
+            {renderOrgSelectWithCustom('first_unit', '第一完成单位', '请选择第一完成单位', true)}
 
             <Form.Item name="paper_type" label="论文水平" rules={[{ required: true }]}>
               <Select placeholder="请选择论文水平">
@@ -462,11 +536,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
           <>
             {commonFields}
             <Form.Item name="patent_no" label="专利号" rules={[{ required: true }]}><Input /></Form.Item>
-            <Form.Item name="assignee" label="权利人" rules={[{ required: true }]}>
-              <Select placeholder="请选择权利人" showSearch>
-                {dicts['organizations'].filter(d => d.name !== '待定').map(d => <Select.Option key={d.id} value={d.name}>{d.name}</Select.Option>)}
-              </Select>
-            </Form.Item>
+            {renderOrgSelectWithCustom('assignee', '权利人', '请选择权利人', true)}
             <Form.Item name="patent_type" label="专利类型" rules={[{ required: true }]}>
               <Select placeholder="请选择专利类型">
                 <Select.Option value="发明专利">发明专利</Select.Option>
@@ -494,11 +564,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
           <>
             {commonFields}
             <Form.Item name="reg_no" label="登记号" rules={[{ required: true }]}><Input /></Form.Item>
-            <Form.Item name="owner_unit" label="著作权人" rules={[{ required: true }]}>
-              <Select placeholder="请选择著作权人" showSearch>
-                {dicts['organizations'].filter(d => d.name !== '待定').map(d => <Select.Option key={d.id} value={d.name}>{d.name}</Select.Option>)}
-              </Select>
-            </Form.Item>
+            {renderOrgSelectWithCustom('owner_unit', '著作权人', '请选择著作权人', true)}
             <Form.Item name="acquisition_method" label="权利取得方式" rules={[{ required: true }]}>
               <Select placeholder="请选择权利取得方式">
                 <Select.Option value="原始取得">原始取得</Select.Option>
@@ -523,12 +589,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
               </Select>
             </Form.Item>
             <Form.Item name="cert_no" label="编号" rules={[{ required: true }]}><Input /></Form.Item>
-            <Form.Item name="applicant" label="申请人" rules={[{ required: true }]}>
-              <Select placeholder="请选择申请人" showSearch allowClear>
-                <Select.Option value="无">无</Select.Option>
-                {dicts['organizations'].filter(d => d.name !== '待定').map(d => <Select.Option key={d.id} value={d.name}>{d.name}</Select.Option>)}
-              </Select>
-            </Form.Item>
+            {renderOrgSelectWithCustom('applicant', '申请人', '请选择申请人', true)}
             <Form.Item name="approve_type" label="通过类别" rules={[{ required: true }]}>
               <Select placeholder="请选择通过类别" allowClear>
                 <Select.Option value="审定">审定</Select.Option>
@@ -549,10 +610,11 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
       title={isRejected ? '修改成果信息（保存后重新提交审核）' : '修改成果信息'}
       open={open}
       onOk={handleOk}
+      confirmLoading={submitting}
       onCancel={onClose}
       okText={isRejected ? '保存并重新提交' : '保存'}
       width={700}
-      destroyOnClose
+      destroyOnHidden
     >
       <Spin spinning={loading}>
         {isRejected && (
@@ -560,7 +622,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
             type="error"
             showIcon
             style={{ marginBottom: 16 }}
-            message="该成果已被驳回，修改保存后将重新进入待审核"
+            title="该成果已被驳回，修改保存后将重新进入待审核"
             description={data.audit_comment ? `驳回意见：${data.audit_comment}` : '审核人未填写驳回意见'}
           />
         )}
@@ -571,7 +633,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>
           附件
         </Divider>
-        <Space direction="vertical" style={{ width: '100%' }} size="small">
+        <Space orientation="vertical" style={{ width: '100%' }} size="small">
           {existingAttachments.length === 0 && (
             <span style={{ color: '#999' }}>暂无附件</span>
           )}
@@ -580,9 +642,15 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
               <Button
                 type="link"
                 style={{ padding: 0 }}
-                onClick={() => {
-                  const token = localStorage.getItem('token');
-                  window.open(`${API_BASE_URL}/api/achievements/attachments/${att.id}/download?token=${token}`, '_blank');
+                onClick={async () => {
+                  try {
+                    await downloadWithAuth(
+                      `${API_BASE_URL}/api/achievements/attachments/${att.id}/download`,
+                      att.file_name
+                    );
+                  } catch {
+                    message.error('附件下载失败');
+                  }
                 }}
               >
                 {att.file_name}

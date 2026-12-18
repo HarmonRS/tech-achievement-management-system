@@ -15,6 +15,7 @@ const { Option } = Select;
 
 const Statistics = () => {
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [data, setData] = useState(null);
   
   // 筛选状态
@@ -35,21 +36,29 @@ const Statistics = () => {
 
   const fetchStatistics = async () => {
     setLoading(true);
+    setLoadError(false);
     try {
-      const token = localStorage.getItem('token');
-      const response = await axios.get(`${API_BASE_URL}/api/statistics`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      const response = await axios.get(`${API_BASE_URL}/api/statistics`);
       setData(response.data);
     } catch (error) {
+      setLoadError(true);
       message.error('获取统计数据失败');
     } finally {
       setLoading(false);
     }
   };
 
-  if (loading || !data) {
+  if (loading) {
     return <div style={{ textAlign: 'center', padding: '50px' }}><Spin size="large" /></div>;
+  }
+
+  if (loadError || !data) {
+    return (
+      <div style={{ textAlign: 'center', padding: '50px' }}>
+        <p style={{ color: '#888', marginBottom: 16 }}>统计数据加载失败</p>
+        <Button type="primary" onClick={fetchStatistics}>重新加载</Button>
+      </div>
+    );
   }
 
   const typeMap = {
@@ -59,7 +68,8 @@ const Statistics = () => {
   };
 
   // 提取所有年份
-  const years = data ? [...new Set(data.deptTypeDetails.map(item => item.year))].filter(y => y).sort((a, b) => b - a) : [];
+  const deptTypeDetails = Array.isArray(data.deptTypeDetails) ? data.deptTypeDetails : [];
+  const years = [...new Set(deptTypeDetails.map(item => item.year))].filter(y => y).sort((a, b) => b - a);
 
   // 动态颜色生成器
   const generateColor = (index) => {
@@ -143,10 +153,15 @@ const Statistics = () => {
   const processTrendData = () => {
     if (!data || !data.byMonth || data.byMonth.length === 0) return [];
 
-    // 1. 获取所有涉及的月份并排序
+    // 1. 获取所有涉及的月份并排序（过滤非法或空月份）
+    const monthRegex = /^\d{4}-\d{2}$/;
     const allMonthsSet = new Set();
-    (data.byMonth || []).forEach(item => allMonthsSet.add(item.month));
-    (data.deptTrendDetails || []).forEach(item => allMonthsSet.add(item.month));
+    (data.byMonth || []).forEach(item => {
+      if (item?.month && monthRegex.test(item.month)) allMonthsSet.add(item.month);
+    });
+    (data.deptTrendDetails || []).forEach(item => {
+      if (item?.month && monthRegex.test(item.month)) allMonthsSet.add(item.month);
+    });
     let sortedMonths = Array.from(allMonthsSet).sort();
 
     if (sortedMonths.length === 0) return [];
@@ -236,7 +251,6 @@ const Statistics = () => {
 
   const handleRadarClick = (data) => {
     if (!data) return;
-    console.log('Radar Click Data:', data);
 
     let item = null;
 
@@ -271,7 +285,7 @@ const Statistics = () => {
     setDetailLoading(true);
     setDetailList([]);
 
-    const params = {};
+    const params = { status: 'approved' };
     if (department) params.department = department;
     if (type) params.type = type;
     if (year && year !== 'all') {
@@ -280,10 +294,8 @@ const Statistics = () => {
     }
 
     try {
-      const token = localStorage.getItem('token');
       const response = await axios.get(`${API_BASE_URL}/api/achievements`, {
-        params,
-        headers: { Authorization: `Bearer ${token}` }
+        params
       });
       setDetailList(response.data);
     } catch (error) {
@@ -300,9 +312,27 @@ const Statistics = () => {
 
   const detailColumns = [
     { title: '成果名称', dataIndex: 'name', key: 'name', ellipsis: true },
-    { title: '主要完成人', dataIndex: 'main_contributors', key: 'main_contributors', ellipsis: true },
+    {
+      title: '主要完成人',
+      dataIndex: 'main_contributors',
+      key: 'main_contributors',
+      ellipsis: true,
+      render: (text, record) => {
+        if (text) return text;
+        const mains = (record.contributors || []).filter(c => c.isMain).map(c => c.name);
+        return mains.length > 0 ? mains.join('、') : '-';
+      }
+    },
     { title: '归属部门', dataIndex: 'assigned_departments', key: 'assigned_departments', render: (depts) => depts ? depts.join(', ') : '-' },
-    { title: '日期', dataIndex: 'achievement_date', key: 'achievement_date', render: (text) => text ? new Date(text).toLocaleDateString() : '-', width: 120 },
+    {
+      title: '日期',
+      dataIndex: 'achievement_date',
+      key: 'achievement_date',
+      render: (text, record) => text
+        ? (record.type === 'forest_seed' ? String(new Date(text).getFullYear()) : new Date(text).toLocaleDateString())
+        : '-',
+      width: 120
+    },
     { 
       title: '状态', dataIndex: 'status', key: 'status', width: 100,
       render: (status) => {
@@ -338,7 +368,7 @@ const Statistics = () => {
             title={
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>部门成果分布 (占比)</span>
-                <Select defaultValue="all" size="small" style={{ width: 100 }} onChange={setPieYear}>
+                <Select value={pieYear} size="small" style={{ width: 100 }} onChange={setPieYear}>
                   <Option value="all">全部年份</Option>
                   {years.map(year => <Option key={year} value={year}>{year}年</Option>)}
                 </Select>
@@ -379,7 +409,7 @@ const Statistics = () => {
             title={
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>成果类型分布 (均衡度)</span>
-                <Select defaultValue="all" size="small" style={{ width: 100 }} onChange={setRadarYear}>
+                <Select value={radarYear} size="small" style={{ width: 100 }} onChange={setRadarYear}>
                   <Option value="all">全部年份</Option>
                   {years.map(year => <Option key={year} value={year}>{year}年</Option>)}
                 </Select>
@@ -431,7 +461,7 @@ const Statistics = () => {
             title={
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>各部门成果种类统计</span>
-                <Select defaultValue="all" style={{ width: 120 }} onChange={setBarYear}>
+                <Select value={barYear} style={{ width: 120 }} onChange={setBarYear}>
                   <Option value="all">全部年份</Option>
                   {years.map(year => <Option key={year} value={year}>{year}年</Option>)}
                 </Select>

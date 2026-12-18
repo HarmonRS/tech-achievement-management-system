@@ -51,6 +51,7 @@ export const dateTips = {
   patent: '请选择专利授权公告日。',
   transformation: '请选择转化合同签订或完成日期。',
   software: '请选择软著证书上的登记日期。',
+  forest_seed: '请选择林木良种审定/认定年份。',
 };
 
 export const nameLabels = {

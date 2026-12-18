@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Select, Spin, message, Form } from 'antd';
 import axios from 'axios';
 import debounce from 'lodash/debounce';
@@ -87,6 +87,12 @@ const UserSearchSelect = ({ value, onChange, placeholder, style, leaderOnly = fa
     }, 500),
     [leaderOnly, excludedKeys]
   );
+
+  useEffect(() => {
+    return () => {
+      fetchUser.cancel();
+    };
+  }, [fetchUser]);
 
   const handleChange = (nextValue, option) => {
     const key = getUserKey(nextValue);

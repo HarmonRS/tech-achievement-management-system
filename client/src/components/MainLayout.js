@@ -14,13 +14,14 @@ import {
   NotificationOutlined
 } from '@ant-design/icons';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { clearAuthStorage, getStoredToken, getStoredUser } from '../utils/auth';
 
 const { Header, Sider, Content } = Layout;
 const { Title } = Typography;
 
 const MainLayout = () => {
   const [collapsed] = useState(false);
-  const [user, setUser] = useState(null);
+  const [user, setUser] = useState(() => getStoredUser());
   const navigate = useNavigate();
   const location = useLocation();
   const {
@@ -28,19 +29,24 @@ const MainLayout = () => {
   } = theme.useToken();
 
   useEffect(() => {
-    const userData = localStorage.getItem('user');
-    if (!userData) {
-      navigate('/login');
+    const token = getStoredToken();
+    const storedUser = getStoredUser();
+    if (!token || !storedUser) {
+      clearAuthStorage();
+      navigate('/login', { replace: true });
     } else {
-      setUser(JSON.parse(userData));
+      setUser(storedUser);
     }
   }, [navigate]);
 
   const handleLogout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
-    navigate('/login');
+    clearAuthStorage();
+    navigate('/login', { replace: true });
   };
+
+  if (!user) {
+    return null;
+  }
 
   const menuItems = [
     {

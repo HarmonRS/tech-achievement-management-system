@@ -372,7 +372,7 @@ const UserManagement = () => {
         open={isModalVisible}
         onOk={() => form.submit()}
         onCancel={() => setIsModalVisible(false)}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} onFinish={handleSubmit} layout="vertical">
           <Form.Item
@@ -408,7 +408,10 @@ const UserManagement = () => {
           <Form.Item
             name="password"
             label={editingUser ? "重置密码（留空不修改）" : "初始密码"}
-            rules={[{ required: !editingUser }]}
+            rules={[
+              { required: !editingUser, message: '请输入初始密码' },
+              { min: 6, message: '密码至少6位' }
+            ]}
           >
             <Input.Password />
           </Form.Item>

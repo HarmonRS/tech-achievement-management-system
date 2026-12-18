@@ -17,6 +17,14 @@ const Register = () => {
     fetchDepartments();
   }, []);
 
+  useEffect(() => {
+    if (countdown <= 0) return undefined;
+    const timer = setTimeout(() => {
+      setCountdown(prev => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [countdown]);
+
   const fetchDepartments = async () => {
     try {
       // 部门管理已合并进字典管理，使用字典接口获取
@@ -41,15 +49,6 @@ const Register = () => {
       });
       message.success('验证码已发送');
       setCountdown(60);
-      const timer = setInterval(() => {
-        setCountdown(prev => {
-          if (prev <= 1) {
-            clearInterval(timer);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
     } catch (error) {
       message.error(error.response?.data?.message || '发送失败');
     } finally {
@@ -141,7 +140,10 @@ const Register = () => {
           <Form.Item
             name="password"
             label="密码"
-            rules={[{ required: true, message: '请输入密码' }]}
+            rules={[
+              { required: true, message: '请输入密码' },
+              { min: 6, message: '密码至少6位' }
+            ]}
           >
             <Input.Password prefix={<LockOutlined />} placeholder="设置登录密码" />
           </Form.Item>

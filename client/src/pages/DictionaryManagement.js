@@ -177,7 +177,7 @@ const DictionaryManagement = () => {
           setEditingRecord(null);
         }}
         onOk={() => form.submit()}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} onFinish={handleAddOrEdit} layout="vertical">
           {activeTab === 'leader-departments' ? (

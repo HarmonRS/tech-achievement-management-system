@@ -397,7 +397,7 @@ const UploadPage = () => {
           label={dateLabels[type] || "成果时间"} 
           rules={[{ required: true }]}
         >
-          <DatePicker style={{ width: '100%' }} />
+          <DatePicker picker={type === 'forest_seed' ? 'year' : 'date'} style={{ width: '100%' }} />
         </Form.Item>
         {type !== 'forest_seed' && (
           <Form.Item name="remarks" label="备注"><Input.TextArea rows={3} /></Form.Item>
@@ -575,11 +575,11 @@ const UploadPage = () => {
         activeKey={type} 
         onChange={(key) => {
           setType(key);
-          form.resetFields();
           setFileList([]);
           setProjectProofFiles([]);
           setProjectPlanFiles([]);
           setProjectSummaryFiles([]);
+          setTimeout(() => form.resetFields(), 0);
         }}
         items={achievementTypes.map(t => ({
           key: t.key,
@@ -663,7 +663,13 @@ const UploadPage = () => {
             <Button type="primary" htmlType="submit" loading={loading}>
               提交审核
             </Button>
-            <Button onClick={() => form.resetFields()}>
+            <Button onClick={() => {
+              form.resetFields();
+              setFileList([]);
+              setProjectProofFiles([]);
+              setProjectPlanFiles([]);
+              setProjectSummaryFiles([]);
+            }}>
               重置
             </Button>
           </Space>
