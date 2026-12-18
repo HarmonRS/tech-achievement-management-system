@@ -1,0 +1,835 @@
+From 1a3645c535977c445dfa63da2c90fb259b7099e8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E7=99=BD=E6=98=8A=E9=93=AD?= <rs_bhm@163.com>
+Date: Fri, 11 Dec 2026 15:43:15 +0800
+Subject: [PATCH 1/2] =?UTF-8?q?feat:=20=E5=AE=A1=E6=A0=B8=E9=A9=B3?=
+ =?UTF-8?q?=E5=9B=9E=E5=90=8E=E5=8F=AF=E4=BF=AE=E6=94=B9=E5=B9=B6=E9=87=8D?=
+ =?UTF-8?q?=E6=96=B0=E6=8F=90=E4=BA=A4=E5=AE=A1=E6=A0=B8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 审核驳回不再删除附件，改为保留，提交人无需重新上传
+- PUT /:id 支持增删附件、编辑时查重（排除自身）、驳回保存后置回待审核
+- 新增 achievement_audit_history 表，记录每次通过/驳回/重新提交
+- 新增 DELETE /:id/attachments/:attachmentId 接口
+- 前端放开被驳回记录的修改入口，编辑页展示驳回意见并支持附件增删
+- 详情页新增审核记录表格
+---
+ client/src/components/AchievementEdit.js      | 100 +++++-
+ .../src/components/AchievementFormRenderer.js |  36 +++
+ client/src/pages/Dashboard.js                 |   7 +-
+ database/schema.sql                           |  17 +-
+ server/routes/achievements.js                 | 300 +++++++++++++++---
+ server/scripts/create_audit_history_table.js  |  41 +++
+ 6 files changed, 441 insertions(+), 60 deletions(-)
+ create mode 100644 server/scripts/create_audit_history_table.js
+
+diff --git a/client/src/components/AchievementEdit.js b/client/src/components/AchievementEdit.js
+index 4ac7a8e..d1557c2 100644
+--- a/client/src/components/AchievementEdit.js
++++ b/client/src/components/AchievementEdit.js
+@@ -1,6 +1,6 @@
+ import React, { useState, useEffect, useCallback } from 'react';
+-import { Modal, Form, Input, DatePicker, InputNumber, message, Spin, Divider, Space, Checkbox, Button, Select, Alert } from 'antd';
+-import { PlusOutlined, MinusCircleOutlined } from '@ant-design/icons';
++import { Modal, Form, Input, DatePicker, InputNumber, message, Spin, Divider, Space, Checkbox, Button, Select, Alert, Upload } from 'antd';
++import { PlusOutlined, MinusCircleOutlined, UploadOutlined, DeleteOutlined } from '@ant-design/icons';
+ import axios from 'axios';
+ import dayjs from 'dayjs';
+ import API_BASE_URL from '../config';
+@@ -22,6 +22,9 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
+   const [form] = Form.useForm();
+   const [loading, setLoading] = useState(false);
+   const [data, setData] = useState(null);
++  const [existingAttachments, setExistingAttachments] = useState([]);
++  const [removedAttachmentIds, setRemovedAttachmentIds] = useState([]);
++  const [newFileList, setNewFileList] = useState([]);
+   const [dicts, setDicts] = useState({
+     organizations: [],
+     'award-types': [],
+@@ -60,6 +63,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
+       });
+       const achievement = response.data;
+       setData(achievement);
++      setExistingAttachments(achievement.attachments || []);
+       
+       // 处理日期字段
+       const formData = { 
+@@ -94,11 +98,19 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
+ 
+   useEffect(() => {
+     if (open && id) {
++      setRemovedAttachmentIds([]);
++      setNewFileList([]);
+       fetchDetails();
+       fetchDicts();
+     }
+   }, [open, id, fetchDetails, fetchDicts]);
+ 
++  // 编辑页删除附件：先标记，保存时统一提交给后端删除
++  const handleRemoveAttachment = (attachmentId) => {
++    setExistingAttachments(prev => prev.filter(att => att.id !== attachmentId));
++    setRemovedAttachmentIds(prev => (prev.includes(attachmentId) ? prev : [...prev, attachmentId]));
++  };
++
+   const handleOk = async () => {
+     try {
+       const values = await form.validateFields();
+@@ -159,16 +171,27 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
+         }
+       });
+ 
+-      await axios.put(`${API_BASE_URL}/api/achievements/${id}`, {
+-        name,
+-        contributors: finalContributors,
+-        achievement_date: achievement_date ? achievement_date.format('YYYY-MM-DD') : null,
+-        remarks,
+-        details
+-      }, {
++      // 改用 FormData 提交，便于同时携带新增附件
++      const formData = new FormData();
++      formData.append('name', name || '');
++      formData.append('contributors', JSON.stringify(finalContributors));
++      if (achievement_date) {
++        formData.append('achievement_date', achievement_date.format('YYYY-MM-DD'));
++      }
++      formData.append('remarks', remarks == null ? '' : remarks);
++      formData.append('details', JSON.stringify(details));
++      formData.append('removed_attachment_ids', JSON.stringify(removedAttachmentIds));
++      newFileList.forEach(item => {
++        const file = item.originFileObj || item;
++        if (file) formData.append('attachments', file);
++      });
++
++      await axios.put(`${API_BASE_URL}/api/achievements/${id}`, formData, {
+         headers: { Authorization: `Bearer ${token}` }
+       });
+-      message.success('修改成功');
++
++      const wasRejected = data && data.status === 'rejected';
++      message.success(wasRejected ? '已修改并重新提交审核' : '修改成功');
+       onSave();
+       onClose();
+     } catch (error) {
+@@ -486,19 +509,74 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
+     }
+   };
+ 
++  const isRejected = !!(data && data.status === 'rejected');
++
+   return (
+     <Modal
+-      title="修改成果信息"
++      title={isRejected ? '修改成果信息（保存后重新提交审核）' : '修改成果信息'}
+       open={open}
+       onOk={handleOk}
+       onCancel={onClose}
++      okText={isRejected ? '保存并重新提交' : '保存'}
+       width={700}
+       destroyOnClose
+     >
+       <Spin spinning={loading}>
++        {isRejected && (
++          <Alert
++            type="error"
++            showIcon
++            style={{ marginBottom: 16 }}
++            message="该成果已被驳回，修改保存后将重新进入待审核"
++            description={data.audit_comment ? `驳回意见：${data.audit_comment}` : '审核人未填写驳回意见'}
++          />
++        )}
+         <Form form={form} layout="vertical">
+           {renderFields()}
+         </Form>
++
++        <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>
++          附件
++        </Divider>
++        <Space direction="vertical" style={{ width: '100%' }} size="small">
++          {existingAttachments.length === 0 && (
++            <span style={{ color: '#999' }}>暂无附件</span>
++          )}
++          {existingAttachments.map(att => (
++            <Space key={att.id}>
++              <Button
++                type="link"
++                style={{ padding: 0 }}
++                onClick={() => {
++                  const token = localStorage.getItem('token');
++                  window.open(`${API_BASE_URL}/api/achievements/attachments/${att.id}/download?token=${token}`, '_blank');
++                }}
++              >
++                {att.file_name}
++              </Button>
++              <Button
++                type="link"
++                size="small"
++                danger
++                icon={<DeleteOutlined />}
++                onClick={() => handleRemoveAttachment(att.id)}
++              >
++                删除
++              </Button>
++            </Space>
++          ))}
++          <Upload
++            multiple
++            fileList={newFileList}
++            beforeUpload={() => false}
++            onChange={({ fileList }) => setNewFileList(fileList)}
++          >
++            <Button icon={<UploadOutlined />}>新增附件</Button>
++          </Upload>
++          <span style={{ color: '#999', fontSize: 12 }}>
++            单个文件不超过 50MB，单次最多 20 个；删除的附件在保存后生效。
++          </span>
++        </Space>
+       </Spin>
+     </Modal>
+   );
+diff --git a/client/src/components/AchievementFormRenderer.js b/client/src/components/AchievementFormRenderer.js
+index 08e6a38..13a7dbc 100644
+--- a/client/src/components/AchievementFormRenderer.js
++++ b/client/src/components/AchievementFormRenderer.js
+@@ -99,6 +99,42 @@ const AchievementFormRenderer = ({ data }) => {
+         </Descriptions.Item>
+       </Descriptions>
+ 
++      {(data.audit_history || []).length > 0 && (
++        <>
++          <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>审核记录</Divider>
++          <Table
++            dataSource={data.audit_history}
++            pagination={false}
++            size="small"
++            rowKey="id"
++            columns={[
++              {
++                title: '时间',
++                dataIndex: 'created_at',
++                width: 180,
++                render: (value) => (value ? new Date(value).toLocaleString() : '-')
++              },
++              {
++                title: '动作',
++                dataIndex: 'action',
++                width: 100,
++                render: (action) => {
++                  const actionMap = {
++                    approved: { color: 'green', text: '审核通过' },
++                    rejected: { color: 'red', text: '驳回' },
++                    resubmitted: { color: 'gold', text: '重新提交' }
++                  };
++                  const meta = actionMap[action] || { color: 'default', text: action };
++                  return <Tag color={meta.color}>{meta.text}</Tag>;
++                }
++              },
++              { title: '操作人', dataIndex: 'auditor_name', width: 120, render: (value) => value || '-' },
++              { title: '审核意见', dataIndex: 'comment', render: (value) => value || '-' }
++            ]}
++          />
++        </>
++      )}
++
+       {(data.contributors || []).length > 0 && (
+         <>
+           <Divider orientation="center" style={{ fontWeight: 'bold', fontSize: '16px', margin: '24px 0', color: '#1890ff' }}>完成人列表</Divider>
+diff --git a/client/src/pages/Dashboard.js b/client/src/pages/Dashboard.js
+index 019409a..7c19371 100644
+--- a/client/src/pages/Dashboard.js
++++ b/client/src/pages/Dashboard.js
+@@ -207,8 +207,11 @@ const Dashboard = () => {
+       render: (_, record) => (
+         <Space>
+           <Button size="small" icon={<EyeOutlined />} onClick={() => { setSelectedId(record.id); setDetailsVisible(true); }}>详情</Button>
+-          {(user.role === 'super_admin' || (user.role === 'user' && record.status === 'pending' && record.user_id === user.id)) && (
+-            <Button size="small" icon={<EditOutlined />} onClick={() => { setSelectedId(record.id); setEditVisible(true); }}>修改</Button>
++          {(user.role === 'super_admin'
++            || (record.user_id === user.id && ['pending', 'rejected'].includes(record.status))) && (
++            <Button size="small" icon={<EditOutlined />} onClick={() => { setSelectedId(record.id); setEditVisible(true); }}>
++              {record.status === 'rejected' ? '修改重提' : '修改'}
++            </Button>
+           )}
+           {(user.role === 'super_admin' || (user.role === 'admin' && record.status === 'rejected') || (user.role === 'user' && record.status === 'pending' && record.user_id === user.id)) && (
+             <Popconfirm title="确定删除吗？" onConfirm={() => handleDelete(record.id)}>
+diff --git a/database/schema.sql b/database/schema.sql
+index a044722..6737013 100644
+--- a/database/schema.sql
++++ b/database/schema.sql
+@@ -259,7 +259,16 @@ CREATE TABLE IF NOT EXISTS notification_attachments (
+ CREATE INDEX IF NOT EXISTS idx_achievements_user ON achievements(user_id);
+ CREATE INDEX IF NOT EXISTS idx_achievements_type ON achievements(type);
+ CREATE INDEX IF NOT EXISTS idx_achievements_status ON achievements(status);
+-CREATE INDEX IF NOT EXISTS idx_achievements_assigned_depts ON achievements USING GIN (assigned_departments);
+-CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+-CREATE INDEX IF NOT EXISTS idx_audit_logs_username ON audit_logs(username);
+-CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
++
++-- 19. 成果审核历史表（驳回 / 通过 / 重新提交的过程留痕）
++CREATE TABLE IF NOT EXISTS achievement_audit_history (
++    id SERIAL PRIMARY KEY,
++    achievement_id INTEGER NOT NULL REFERENCES achievements(id) ON DELETE CASCADE,
++    action VARCHAR(20) NOT NULL,
++    comment TEXT,
++    auditor_id INTEGER,
++    auditor_name VARCHAR(100),
++    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
++);
++
++CREATE INDEX IF NOT EXISTS idx_audit_history_achievement ON achievement_audit_history(achievement_id);
+diff --git a/server/routes/achievements.js b/server/routes/achievements.js
+index 52405b9..fc3ad2b 100644
+--- a/server/routes/achievements.js
++++ b/server/routes/achievements.js
+@@ -215,6 +215,100 @@ const cleanupUploadedFiles = (files = []) => {
+     }
+ };
+ 
++// 上传文件名还原：部分客户端提交的中文名会被按 latin1 解析
++const decodeOriginalName = (originalName) => {
++    if (!/[^\u0000-\u00ff]/.test(originalName)) {
++        try {
++            const decodedName = Buffer.from(originalName, 'latin1').toString('utf8');
++            if (/[\u4e00-\u9fa5]/.test(decodedName)) {
++                return decodedName;
++            }
++        } catch (e) {
++            logger.warn(`文件名校验失败: ${originalName}`);
++        }
++    }
++    return originalName;
++};
++
++// 解析 JSON 数组字段（multipart 表单传来的是字符串）
++const parseJsonArray = (value) => {
++    if (!value) return [];
++    if (Array.isArray(value)) return value;
++    try {
++        const parsed = JSON.parse(value);
++        return Array.isArray(parsed) ? parsed : [];
++    } catch (e) {
++        return [];
++    }
++};
++
++// 附件 ID 列表：只保留正整数
++const parseIdList = (value) => parseJsonArray(value)
++    .map(v => parseInt(v, 10))
++    .filter(v => Number.isInteger(v) && v > 0);
++
++// 查重：按成果类型取唯一性字段；重复检查一律排除已驳回记录，编辑时用 excludeId 排除自身
++const buildDuplicateCheck = ({ type, name, achievement_date, details = {}, excludeId = null }) => {
++    let sql = '';
++    let params = [];
++
++    if (type === 'patent' && details.patent_no) {
++        sql = 'SELECT a.id, u.real_name, a.created_at FROM achievement_patent d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.patent_no = $1';
++        params = [details.patent_no];
++    } else if (type === 'software' && details.reg_no) {
++        sql = 'SELECT a.id, u.real_name, a.created_at FROM achievement_software d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.reg_no = $1';
++        params = [details.reg_no];
++    } else if (type === 'standard' && details.standard_no) {
++        sql = 'SELECT a.id, u.real_name, a.created_at FROM achievement_standard d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.standard_no = $1';
++        params = [details.standard_no];
++    } else if (type === 'forest_seed' && details.cert_no) {
++        sql = 'SELECT a.id, u.real_name, a.created_at FROM achievement_forest_seed d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.cert_no = $1';
++        params = [details.cert_no];
++    } else if (type === 'paper' && details.doi) {
++        sql = 'SELECT a.id, u.real_name, a.created_at FROM achievement_paper d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.doi = $1';
++        params = [details.doi];
++    } else {
++        sql = 'SELECT a.id, u.real_name, a.created_at FROM achievements a JOIN users u ON a.user_id = u.id WHERE a.name = $1 AND a.type = $2 AND a.achievement_date = $3';
++        params = [name, type, achievement_date];
++    }
++
++    sql += " AND a.status != 'rejected'";
++    if (Number.isInteger(excludeId)) {
++        params.push(excludeId);
++        sql += ` AND a.id != $${params.length}`;
++    }
++
++    return { sql, params };
++};
++
++// 审核历史表：随服务启动幂等创建，避免迁移脚本未执行时审核接口不可用
++// 服务随开机启动时 PostgreSQL 可能尚未就绪，失败后按间隔重试
++const ensureAuditHistoryTable = async (retries = 3) => {
++    for (let attempt = 1; attempt <= retries; attempt++) {
++        try {
++            await db.query(`
++                CREATE TABLE IF NOT EXISTS achievement_audit_history (
++                    id SERIAL PRIMARY KEY,
++                    achievement_id INTEGER NOT NULL REFERENCES achievements(id) ON DELETE CASCADE,
++                    action VARCHAR(20) NOT NULL,
++                    comment TEXT,
++                    auditor_id INTEGER,
++                    auditor_name VARCHAR(100),
++                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
++                );
++                CREATE INDEX IF NOT EXISTS idx_audit_history_achievement ON achievement_audit_history(achievement_id);
++            `);
++            return;
++        } catch (err) {
++            logger.error(`审核历史表初始化失败（第 ${attempt} 次）: ${err.message}`);
++            if (attempt < retries) {
++                await new Promise(resolve => setTimeout(resolve, 5000));
++            }
++        }
++    }
++};
++ensureAuditHistoryTable();
++
+ // 閰嶇疆 Multer 鐢ㄤ簬鏂囦欢涓婁紶
+ const storage = multer.diskStorage({
+     destination: (req, file, cb) => {
+@@ -267,6 +361,17 @@ const upload = multer({
+     }
+ });
+ 
++// PUT 同样需要接收附件（编辑时可增删附件），统一包一层处理上传错误
++const uploadAny = (req, res, next) => {
++    upload.any()(req, res, (err) => {
++        if (err) {
++            cleanupUploadedFiles(req.files || []);
++            return res.status(400).json({ message: err.message });
++        }
++        next();
++    });
++};
++
+ 
+ router.post('/', verifyToken, (req, res, next) => {
+     upload.any()(req, res, async (err) => {
+@@ -388,29 +493,12 @@ router.post('/', verifyToken, (req, res, next) => {
+         await client.query('BEGIN');
+ 
+         // --- 鏌ラ噸閫昏緫 ---
+-        let duplicateCheckQuery = '';
+-        let duplicateCheckParams = [];
+-
+-        if (type === 'patent' && parsedDetails.patent_no) {
+-            duplicateCheckQuery = 'SELECT a.id, u.real_name, a.created_at FROM achievement_patent d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.patent_no = $1 AND a.status != \'rejected\'';
+-            duplicateCheckParams = [parsedDetails.patent_no];
+-        } else if (type === 'software' && parsedDetails.reg_no) {
+-            duplicateCheckQuery = 'SELECT a.id, u.real_name, a.created_at FROM achievement_software d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.reg_no = $1 AND a.status != \'rejected\'';
+-            duplicateCheckParams = [parsedDetails.reg_no];
+-        } else if (type === 'standard' && parsedDetails.standard_no) {
+-            duplicateCheckQuery = 'SELECT a.id, u.real_name, a.created_at FROM achievement_standard d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.standard_no = $1 AND a.status != \'rejected\'';
+-            duplicateCheckParams = [parsedDetails.standard_no];
+-        } else if (type === 'forest_seed' && parsedDetails.cert_no) {
+-            duplicateCheckQuery = 'SELECT a.id, u.real_name, a.created_at FROM achievement_forest_seed d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.cert_no = $1 AND a.status != \'rejected\'';
+-            duplicateCheckParams = [parsedDetails.cert_no];
+-        } else if (type === 'paper' && parsedDetails.doi) {
+-            duplicateCheckQuery = 'SELECT a.id, u.real_name, a.created_at FROM achievement_paper d JOIN achievements a ON d.achievement_id = a.id JOIN users u ON a.user_id = u.id WHERE d.doi = $1 AND a.status != \'rejected\'';
+-            duplicateCheckParams = [parsedDetails.doi];
+-        } else {
+-
+-            duplicateCheckQuery = 'SELECT a.id, u.real_name, a.created_at FROM achievements a JOIN users u ON a.user_id = u.id WHERE a.name = $1 AND a.type = $2 AND a.achievement_date = $3 AND a.status != \'rejected\'';
+-            duplicateCheckParams = [name, type, achievement_date];
+-        }
++        const { sql: duplicateCheckQuery, params: duplicateCheckParams } = buildDuplicateCheck({
++            type,
++            name,
++            achievement_date,
++            details: parsedDetails
++        });
+ 
+         if (duplicateCheckQuery) {
+             const dupRes = await client.query(duplicateCheckQuery, duplicateCheckParams);
+@@ -1194,7 +1282,19 @@ router.get('/:id', verifyToken, async (req, res) => {
+         }
+         const attachmentsRes = await db.query('SELECT * FROM achievement_attachments WHERE achievement_id = $1', [id]);
+ 
+-        res.json({ ...normalizedAchievement, details, attachments: attachmentsRes.rows });
++        // 审核记录：保存每一次驳回/通过/重新提交，便于提交人看到历次意见
++        let auditHistory = [];
++        try {
++            const historyRes = await db.query(
++                'SELECT id, action, comment, auditor_name, created_at FROM achievement_audit_history WHERE achievement_id = $1 ORDER BY created_at ASC, id ASC',
++                [id]
++            );
++            auditHistory = historyRes.rows;
++        } catch (e) {
++            auditHistory = [];
++        }
++
++        res.json({ ...normalizedAchievement, details, attachments: attachmentsRes.rows, audit_history: auditHistory });
+     } catch (err) {
+         console.error(err);
+         res.status(500).json({ message: 'Server error' });
+@@ -1230,24 +1330,18 @@ router.post('/audit/:id', verifyToken, isAdmin, async (req, res) => {
+         );
+ 
+ 
+-        if (status === 'rejected') {
+-            const filesRes = await client.query('SELECT file_path FROM achievement_attachments WHERE achievement_id = $1', [id]);
+-
+-            for (const row of filesRes.rows) {
+-                const filePath = findFile(row.file_path);
+-                if (filePath) {
+-                    try { fs.unlinkSync(filePath); } catch (e) {}
+-                }
+-            }
+-            await client.query('DELETE FROM achievement_attachments WHERE achievement_id = $1', [id]);
+-        }
++        // 驳回时保留原附件：提交人可在原附件基础上修改并重新提交，无需重新上传
++        await client.query(
++            'INSERT INTO achievement_audit_history (achievement_id, action, comment, auditor_id, auditor_name) VALUES ($1, $2, $3, $4, $5)',
++            [id, status, audit_comment || '', req.user.id, req.user.real_name || req.user.username]
++        );
+ 
+         await client.query('COMMIT');
+         
+         const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+         logger.info(`管理员 ${req.user.username} 审核了成果 ID ${id}: 状态变更为 ${status} (IP: ${clientIp})`);
+         
+-        res.json({ message: status === 'rejected' ? 'Rejected and related attachments cleaned' : 'Audit completed' });
++        res.json({ message: status === 'rejected' ? '已驳回，原附件已保留，提交人可修改后重新提交审核' : '审核通过' });
+     } catch (err) {
+         await client.query('ROLLBACK');
+         console.error(err);
+@@ -1258,9 +1352,11 @@ router.post('/audit/:id', verifyToken, isAdmin, async (req, res) => {
+ });
+ 
+ 
+-router.put('/:id', verifyToken, async (req, res) => {
++router.put('/:id', verifyToken, uploadAny, async (req, res) => {
+     const { id } = req.params;
+     const { details, name, contributors, achievement_date, remarks } = req.body;
++    const files = req.files || [];
++    const removedAttachmentIds = parseIdList(req.body.removed_attachment_ids);
+     let parsedDetails = details || {};
+     let parsedContributors = contributors || [];
+ 
+@@ -1281,13 +1377,14 @@ router.put('/:id', verifyToken, async (req, res) => {
+ 
+     const contributorKeySet = new Set();
+     for (const c of parsedContributors) {
+-        const name = String(c.name || '').trim();
++        const contributorName = String(c.name || '').trim();
+         const phone = String(c.phone || '').trim();
+-        const contributorKey = `${name}\u0000${phone}`;
+-        if (name && phone && contributorKeySet.has(contributorKey)) {
+-            return res.status(400).json({ message: `完成人不能重复：${name} (${phone})` });
++        const contributorKey = `${contributorName}\u0000${phone}`;
++        if (contributorName && phone && contributorKeySet.has(contributorKey)) {
++            cleanupUploadedFiles(files);
++            return res.status(400).json({ message: `完成人不能重复：${contributorName} (${phone})` });
+         }
+-        if (name && phone) contributorKeySet.add(contributorKey);
++        if (contributorName && phone) contributorKeySet.add(contributorKey);
+     }
+ 
+     const client = await db.pool.connect();
+@@ -1297,6 +1394,7 @@ router.put('/:id', verifyToken, async (req, res) => {
+         const baseRes = await client.query('SELECT type, user_id, status FROM achievements WHERE id = $1', [id]);
+         if (baseRes.rows.length === 0) {
+             await client.query('ROLLBACK');
++            cleanupUploadedFiles(files);
+             return res.status(404).json({ message: '未找到该成果' });
+         }
+         
+@@ -1309,6 +1407,7 @@ router.put('/:id', verifyToken, async (req, res) => {
+                     const r = parseInt(c.ranking);
+                     if (rankingSet.has(r)) {
+                         await client.query('ROLLBACK');
++                        cleanupUploadedFiles(files);
+                         return res.status(400).json({ message: `Duplicate ranking: #${r}` });
+                     }
+                     rankingSet.add(r);
+@@ -1325,9 +1424,29 @@ router.put('/:id', verifyToken, async (req, res) => {
+ 
+         if (!canEdit) {
+             await client.query('ROLLBACK');
++            cleanupUploadedFiles(files);
+             return res.status(403).json({ message: '无权修改（仅超级管理员，或成果提交人在待审核/已驳回状态下可修改）' });
+         }
+ 
++        // 编辑时同样查重，排除自身，避免自己的记录与自己冲突
++        const numericId = Number(id);
++        const duplicate = buildDuplicateCheck({
++            type: achievement.type,
++            name,
++            achievement_date,
++            details: parsedDetails,
++            excludeId: Number.isInteger(numericId) ? numericId : null
++        });
++        const dupRes = await client.query(duplicate.sql, duplicate.params);
++        if (dupRes.rows.length > 0) {
++            const dup = dupRes.rows[0];
++            await client.query('ROLLBACK');
++            cleanupUploadedFiles(files);
++            return res.status(409).json({
++                message: `查重未通过：已存在相同编号的成果（提交人：${dup.real_name}，提交时间：${new Date(dup.created_at).toLocaleString()}）`
++            });
++        }
++
+         const type = achievement.type;
+ 
+         let updateQuery = '';
+@@ -1431,10 +1550,60 @@ router.put('/:id', verifyToken, async (req, res) => {
+             'UPDATE achievements SET name=$2, main_contributors=$3, all_contributors=$4, contributor_phones=$5, achievement_date=$6, remarks=$7, contributors=$8, assigned_departments=$9, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
+             [id, name, main_contributors_str, all_contributors_str, contributor_phones_str, achievement_date, remarks, JSON.stringify(processedContributors), assignedDepartments]
+         );
++
++        // 附件：先删被移除的（记录与文件），再追加本次新上传的
++        if (removedAttachmentIds.length > 0) {
++            const removedRes = await client.query(
++                'SELECT id, file_path FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
++                [id, removedAttachmentIds]
++            );
++            for (const row of removedRes.rows) {
++                const filePath = findFile(row.file_path);
++                if (filePath) {
++                    try { fs.unlinkSync(filePath); } catch (e) {}
++                }
++            }
++            await client.query(
++                'DELETE FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
++                [id, removedAttachmentIds]
++            );
++        }
++
++        const uploadRootDir = getUploadRootDir();
++        for (const file of files) {
++            const originalName = decodeOriginalName(file.originalname);
++            const relativePath = path.relative(uploadRootDir, file.path).split(path.sep).join('/');
++            await client.query(
++                'INSERT INTO achievement_attachments (achievement_id, file_name, file_path) VALUES ($1, $2, $3)',
++                [id, originalName, relativePath]
++            );
++        }
++
++        // 被驳回的成果修改后重新进入待审核，并留下一条重新提交记录
++        const resubmitted = achievement.status === 'rejected';
++        if (resubmitted) {
++            await client.query(
++                "UPDATE achievements SET status = 'pending', updated_at = CURRENT_TIMESTAMP WHERE id = $1",
++                [id]
++            );
++            await client.query(
++                'INSERT INTO achievement_audit_history (achievement_id, action, comment, auditor_id, auditor_name) VALUES ($1, $2, $3, $4, $5)',
++                [id, 'resubmitted', '', req.user.id, req.user.real_name || req.user.username]
++            );
++        }
++
+         await client.query('COMMIT');
+-        res.json({ message: '修改成功' });
++
++        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
++        logger.info(`用户 ${req.user.username} 修改了成果 ID ${id}${resubmitted ? '（已驳回，修改后重新提交审核）' : ''} (IP: ${clientIp})`);
++
++        res.json({
++            message: resubmitted ? '已修改并重新提交审核' : '修改成功',
++            status: resubmitted ? 'pending' : achievement.status
++        });
+     } catch (err) {
+         await client.query('ROLLBACK');
++        cleanupUploadedFiles(files);
+         console.error(err);
+         res.status(500).json({ message: 'Server error' });
+     } finally {
+@@ -1443,6 +1612,49 @@ router.put('/:id', verifyToken, async (req, res) => {
+ });
+ 
+ 
++// 删除单个附件（编辑页使用）：仅超级管理员，或提交人在待审核/已驳回状态下可删
++router.delete('/:id/attachments/:attachmentId', verifyToken, async (req, res) => {
++    const { id, attachmentId } = req.params;
++    try {
++        const baseRes = await db.query('SELECT user_id, status FROM achievements WHERE id = $1', [id]);
++        if (baseRes.rows.length === 0) return res.status(404).json({ message: '未找到该成果' });
++
++        const achievement = baseRes.rows[0];
++        let canDelete = false;
++        if (req.user.role === 'super_admin') {
++            canDelete = true;
++        } else if (achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status)) {
++            canDelete = true;
++        }
++
++        if (!canDelete) {
++            return res.status(403).json({ message: '无权删除附件（仅超级管理员，或成果提交人在待审核/已驳回状态下可删除）' });
++        }
++
++        const attRes = await db.query(
++            'SELECT id, file_path FROM achievement_attachments WHERE id = $1 AND achievement_id = $2',
++            [attachmentId, id]
++        );
++        if (attRes.rows.length === 0) return res.status(404).json({ message: '未找到该附件' });
++
++        const attachment = attRes.rows[0];
++        const filePath = findFile(attachment.file_path);
++        if (filePath) {
++            try { fs.unlinkSync(filePath); } catch (e) {}
++        }
++        await db.query('DELETE FROM achievement_attachments WHERE id = $1', [attachmentId]);
++
++        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
++        logger.info(`用户 ${req.user.username} 删除了成果 ID ${id} 的附件 ${attachmentId} (IP: ${clientIp})`);
++
++        res.json({ message: '附件已删除' });
++    } catch (err) {
++        console.error(err);
++        res.status(500).json({ message: 'Server error' });
++    }
++});
++
++
+ router.delete('/:id', verifyToken, async (req, res) => {
+     const { id } = req.params;
+     const client = await db.pool.connect();
+@@ -1544,3 +1756,5 @@ router.get('/:id/attachments/zip', verifyToken, async (req, res) => {
+ 
+ module.exports = router;
+ 
++
++
+diff --git a/server/scripts/create_audit_history_table.js b/server/scripts/create_audit_history_table.js
+new file mode 100644
+index 0000000..310e3b8
+--- /dev/null
++++ b/server/scripts/create_audit_history_table.js
+@@ -0,0 +1,41 @@
++const db = require('../db');
++
++// 审核历史表：记录每一次通过、驳回和重新提交，供提交人与管理员查看过程
++// 可重复执行；服务启动时 achievements 路由也会幂等创建该表，此脚本用于手工迁移与核对
++async function createTable() {
++    const client = await db.pool.connect();
++    try {
++        console.log('开始创建审核历史表...');
++        await client.query('BEGIN');
++
++        await client.query(`
++            CREATE TABLE IF NOT EXISTS achievement_audit_history (
++                id SERIAL PRIMARY KEY,
++                achievement_id INTEGER NOT NULL REFERENCES achievements(id) ON DELETE CASCADE,
++                action VARCHAR(20) NOT NULL,
++                comment TEXT,
++                auditor_id INTEGER,
++                auditor_name VARCHAR(100),
++                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
++            );
++        `);
++        console.log('achievement_audit_history 表创建成功');
++
++        await client.query(`
++            CREATE INDEX IF NOT EXISTS idx_audit_history_achievement
++                ON achievement_audit_history(achievement_id);
++        `);
++        console.log('索引创建成功');
++
++        await client.query('COMMIT');
++        console.log('完成');
++    } catch (err) {
++        await client.query('ROLLBACK');
++        console.error('创建表失败:', err);
++    } finally {
++        client.release();
++        process.exit();
++    }
++}
++
++createTable();
+-- 
+2.56.1.windows.2
+
+
+From 2561dcb6f1aba4b6b8ee06234da49073c6914384 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E7=99=BD=E6=98=8A=E9=93=AD?= <rs_bhm@163.com>
+Date: Fri, 11 Dec 2026 16:09:12 +0800
+Subject: [PATCH 2/2] =?UTF-8?q?fix:=20=E9=99=84=E4=BB=B6=E5=88=A0=E9=99=A4?=
+ =?UTF-8?q?=E6=94=B9=E4=B8=BA=E4=BA=8B=E5=8A=A1=E6=8F=90=E4=BA=A4=E5=90=8E?=
+ =?UTF-8?q?=E6=89=A7=E8=A1=8C=EF=BC=8C=E7=BC=96=E8=BE=91=E9=A1=B5=E5=88=87?=
+ =?UTF-8?q?=E6=8D=A2=E8=AE=B0=E5=BD=95=E6=97=B6=E9=87=8D=E7=BD=AE=E9=99=84?=
+ =?UTF-8?q?=E4=BB=B6=E7=8A=B6=E6=80=81?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- PUT 删除附件：事务内只删记录，文件在 COMMIT 成功后清理，避免回滚后记录指向已删除文件
+- DELETE 单个附件：先删记录再删文件，同样避免脏引用
+- 编辑页每次打开重置附件列表，避免上一条记录的数据残留
+---
+ client/src/components/AchievementEdit.js |  1 +
+ server/routes/achievements.js            | 27 ++++++++++++++++++------
+ 2 files changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/client/src/components/AchievementEdit.js b/client/src/components/AchievementEdit.js
+index d1557c2..93962d0 100644
+--- a/client/src/components/AchievementEdit.js
++++ b/client/src/components/AchievementEdit.js
+@@ -100,6 +100,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
+     if (open && id) {
+       setRemovedAttachmentIds([]);
+       setNewFileList([]);
++      setExistingAttachments([]);
+       fetchDetails();
+       fetchDicts();
+     }
+diff --git a/server/routes/achievements.js b/server/routes/achievements.js
+index fc3ad2b..03d7996 100644
+--- a/server/routes/achievements.js
++++ b/server/routes/achievements.js
+@@ -1551,7 +1551,9 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
+             [id, name, main_contributors_str, all_contributors_str, contributor_phones_str, achievement_date, remarks, JSON.stringify(processedContributors), assignedDepartments]
+         );
+ 
+-        // 附件：先删被移除的（记录与文件），再追加本次新上传的
++        // 附件：先删记录，文件路径先攒起来，等事务提交后再删文件
++        // 这样即使后面回滚，也不会出现“库里有记录、磁盘上文件已经没了”的脏状态
++        const filesToRemove = [];
+         if (removedAttachmentIds.length > 0) {
+             const removedRes = await client.query(
+                 'SELECT id, file_path FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
+@@ -1559,9 +1561,7 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
+             );
+             for (const row of removedRes.rows) {
+                 const filePath = findFile(row.file_path);
+-                if (filePath) {
+-                    try { fs.unlinkSync(filePath); } catch (e) {}
+-                }
++                if (filePath) filesToRemove.push(filePath);
+             }
+             await client.query(
+                 'DELETE FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
+@@ -1594,6 +1594,15 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
+ 
+         await client.query('COMMIT');
+ 
++        // 事务已提交，再清理磁盘文件
++        for (const filePath of filesToRemove) {
++            try {
++                fs.unlinkSync(filePath);
++            } catch (e) {
++                logger.warn(`删除附件文件失败: ${filePath}`);
++            }
++        }
++
+         const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+         logger.info(`用户 ${req.user.username} 修改了成果 ID ${id}${resubmitted ? '（已驳回，修改后重新提交审核）' : ''} (IP: ${clientIp})`);
+ 
+@@ -1638,11 +1647,17 @@ router.delete('/:id/attachments/:attachmentId', verifyToken, async (req, res) =>
+         if (attRes.rows.length === 0) return res.status(404).json({ message: '未找到该附件' });
+ 
+         const attachment = attRes.rows[0];
++        // 先删记录，再删文件：文件删失败最多留一个孤立文件，不会出现记录指向不存在的文件
++        await db.query('DELETE FROM achievement_attachments WHERE id = $1', [attachmentId]);
++
+         const filePath = findFile(attachment.file_path);
+         if (filePath) {
+-            try { fs.unlinkSync(filePath); } catch (e) {}
++            try {
++                fs.unlinkSync(filePath);
++            } catch (e) {
++                logger.warn(`删除附件文件失败: ${filePath}`);
++            }
+         }
+-        await db.query('DELETE FROM achievement_attachments WHERE id = $1', [attachmentId]);
+ 
+         const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+         logger.info(`用户 ${req.user.username} 删除了成果 ID ${id} 的附件 ${attachmentId} (IP: ${clientIp})`);
+-- 
+2.56.1.windows.2
+
