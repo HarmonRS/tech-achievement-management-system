@@ -4,6 +4,9 @@ const bcrypt = require('bcryptjs');
 const db = require('../db');
 const { verifyToken, isSuperAdmin, isSystemAdmin } = require('../middleware/auth');
 
+const { ALLOWED_ROLES, DEPARTMENT_ROLES, validPassword, validateId } = require('../utils/validation');
+router.param('id', validateId);
+
 // 搜索用户 (所有登录用户可用，用于成果录入选择作者)
 router.get('/search', verifyToken, async (req, res) => {
     const { keyword, leaderOnly } = req.query;
@@ -70,135 +73,116 @@ router.get('/', verifyToken, isSystemAdmin, async (req, res) => {
     }
 });
 
-// 创建新用户 (仅超管)
-router.post('/', verifyToken, isSuperAdmin, async (req, res) => {
-    const { username, password, role, real_name, department: inputDepartment } = req.body;
-    let department = inputDepartment;
-    
-    if (!username || !password || !role) {
-        return res.status(400).json({ message: '缺少必填字段 (username, password, role)' });
+const nextVersion = 'CASE WHEN token_version >= 2000000000 THEN 1 ELSE COALESCE(token_version, 0) + 1 END';
+
+function validateUser({ username, role, department, password }, creating) {
+    if (typeof username !== 'string' || !/^1[3-9]\d{9}$/.test(username)) return '手机号格式不正确';
+    if (!ALLOWED_ROLES.has(role)) return '无效的用户角色';
+    if (DEPARTMENT_ROLES.has(role) && (typeof department !== 'string' || !department.trim())) {
+        return '该角色必须指定部门';
     }
+    // 编辑时空密码表示保留原密码。
+    if ((creating || (password != null && password !== '')) && !validPassword(password)) {
+        return '密码长度至少为6位';
+    }
+}
 
+async function departmentStatus(role, department) {
+    if (!DEPARTMENT_ROLES.has(role)) return 'verified';
+    const result = await db.query('SELECT 1 FROM departments WHERE name = $1', [department]);
+    return result.rows.length ? 'verified' : 'pending';
+}
+
+function userError(err, res, next) {
+    if (err.code === '23505') return res.status(400).json({ message: '该手机号已注册' });
+    next(err);
+}
+
+// 创建新用户 (仅超管)
+router.post('/', verifyToken, isSuperAdmin, async (req, res, next) => {
+    const message = validateUser(req.body || {}, true);
+    if (message) return res.status(400).json({ message });
+    const { username, password, role, real_name, department } = req.body;
     try {
-        // 手机号格式校验
-        if (!/^1[3-9]\d{9}$/.test(username)) {
-            return res.status(400).json({ message: '手机号格式不正确' });
-        }
-
-        const userExists = await db.query('SELECT * FROM users WHERE username = $1', [username]);
-        if (userExists.rows.length > 0) {
-            return res.status(400).json({ message: '该手机号已注册' });
-        }
-
-        // 校验部门
-        let deptStatus = 'verified';
-        if (['admin', 'user'].includes(role)) {
-            if (!department) {
-                return res.status(400).json({ message: '该角色必须指定部门' });
-            }
-            const deptCheck = await db.query('SELECT * FROM departments WHERE name = $1', [department]);
-            deptStatus = deptCheck.rows.length > 0 ? 'verified' : 'pending';
-        } else {
-            // super_admin 或 maintainer 可以没有部门
-            if (!department) department = null;
-        }
-
-        const salt = await bcrypt.genSalt(10);
-        const passwordHash = await bcrypt.hash(password, salt);
-
+        const deptStatus = await departmentStatus(role, department);
+        const passwordHash = await bcrypt.hash(password, 10);
         const result = await db.query(
             'INSERT INTO users (username, password_hash, role, real_name, department, dept_status) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, username, role, real_name, department, dept_status',
-            [username, passwordHash, role, real_name, department, deptStatus]
+            [username, passwordHash, role, real_name, department || null, deptStatus]
         );
         res.status(201).json(result.rows[0]);
     } catch (err) {
-        res.status(500).json({ message: '服务器错误' });
+        userError(err, res, next);
     }
 });
 
-// 修改用户信息 (系统管理员：超管或维护员)
-router.put('/:id', verifyToken, isSystemAdmin, async (req, res) => {
+router.put('/:id', verifyToken, isSystemAdmin, async (req, res, next) => {
     const { id } = req.params;
-    let { username, role, real_name, department, password } = req.body;
-
-    // 如果是维护员，只能修改密码，忽略其他字段
+    const { username, role, real_name, department, password } = req.body || {};
     if (req.user.role === 'maintainer') {
-        if (!password) {
-            return res.json({ message: '未提供新密码，无任何修改' });
+        const target = await db.query('SELECT role FROM users WHERE id = $1', [id]);
+        if (!target.rows.length) return res.status(404).json({ message: '用户不存在' });
+        if (['super_admin', 'maintainer'].includes(target.rows[0].role)) {
+            return res.status(403).json({ message: '无权修改此用户' });
         }
-        try {
-            const salt = await bcrypt.genSalt(10);
-            const passwordHash = await bcrypt.hash(password, salt);
-            await db.query(
-                'UPDATE users SET password_hash=$1, token_version = CASE WHEN token_version >= 2000000000 THEN 1 ELSE token_version + 1 END WHERE id=$2',
-                [passwordHash, id]
-            );
-            return res.json({ message: '密码重置成功' });
-        } catch (err) {
-            return res.status(500).json({ message: '服务器错误' });
-        }
+        if (!validPassword(password)) return res.status(400).json({ message: '密码长度至少为6位' });
+
+        // 哈希期间目标角色可能变更，写入时再次检查。
+        const result = await db.query(
+            `UPDATE users SET password_hash = $1, token_version = ${nextVersion}
+             WHERE id = $2 AND role NOT IN ('super_admin', 'maintainer')`,
+            [await bcrypt.hash(password, 10), id]
+        );
+        if (!result.rowCount) return res.status(403).json({ message: '无权修改此用户' });
+        return res.json({ message: '密码重置成功' });
     }
 
-    // 以下逻辑仅适用于超级管理员 (super_admin)
+    const message = validateUser(req.body || {}, false);
+    if (message) return res.status(400).json({ message });
     try {
-        // 手机号格式校验
-        if (!/^1[3-9]\d{9}$/.test(username)) {
-            return res.status(400).json({ message: '手机号格式不正确' });
-        }
-
-        // 校验部门
-        let deptStatus = 'verified';
-        if (['admin', 'user'].includes(role)) {
-            if (!department) {
-                return res.status(400).json({ message: '该角色必须指定部门' });
-            }
-            const deptCheck = await db.query('SELECT * FROM departments WHERE name = $1', [department]);
-            deptStatus = deptCheck.rows.length > 0 ? 'verified' : 'pending';
-        } else {
-            // super_admin 或 maintainer 可以没有部门
-            if (!department) department = null;
-        }
-
-        let query = 'UPDATE users SET username=$1, role=$2, real_name=$3, department=$4, dept_status=$5';
-        let params = [username, role, real_name, department, deptStatus, id];
-        
-        if (password) {
-            const salt = await bcrypt.genSalt(10);
-            const passwordHash = await bcrypt.hash(password, salt);
-            query += ', password_hash=$6, token_version = CASE WHEN token_version >= 2000000000 THEN 1 ELSE token_version + 1 END WHERE id=$7';
-            params = [username, role, real_name, department, deptStatus, passwordHash, id];
-        } else {
-            query += ' WHERE id=$6';
-        }
-
-        await db.query(query, params);
+        const deptStatus = await departmentStatus(role, department);
+        const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+        const result = await db.query(
+            `UPDATE users SET username=$1, role=$2, real_name=$3, department=$4, dept_status=$5,
+                password_hash = COALESCE($6, password_hash),
+                token_version = CASE WHEN role IS DISTINCT FROM $2 OR $6 IS NOT NULL
+                    THEN ${nextVersion} ELSE token_version END
+             WHERE id=$7`,
+            [username, role, real_name, department || null, deptStatus, passwordHash, id]
+        );
+        if (!result.rowCount) return res.status(404).json({ message: '用户不存在' });
         res.json({ message: '修改成功' });
     } catch (err) {
-        res.status(500).json({ message: '服务器错误' });
+        userError(err, res, next);
     }
 });
 
-// 删除用户 (仅超管)
 router.delete('/:id', verifyToken, isSuperAdmin, async (req, res) => {
     const { id } = req.params;
+    if (Number(id) === req.user.id) {
+        return res.status(400).json({ message: '不能删除当前登录账号' });
+    }
+    const client = await db.pool.connect();
     try {
-        // 防止删除自己
-        if (parseInt(id) === req.user.id) {
-            return res.status(400).json({ message: '不能删除当前登录账号' });
-        }
-
-        // 检查是否有关联的成果
-        const achievementCheck = await db.query('SELECT id FROM achievements WHERE user_id = $1 LIMIT 1', [id]);
-        if (achievementCheck.rows.length > 0) {
+        await client.query('BEGIN');
+        await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [id]);
+        const linked = await client.query('SELECT id FROM achievements WHERE user_id = $1 LIMIT 1', [id]);
+        if (linked.rows.length) {
+            await client.query('ROLLBACK');
             return res.status(400).json({ message: '该用户有关联的成果数据，无法直接删除。请先处理关联数据。' });
         }
-
-        await db.query('DELETE FROM users WHERE id = $1', [id]);
-        res.json({ message: '删除成功' });
+        await client.query('UPDATE audit_logs SET user_id = NULL WHERE user_id = $1', [id]);
+        await client.query('UPDATE notifications SET publisher_id = NULL WHERE publisher_id = $1', [id]);
+        await client.query('UPDATE achievement_report SET approver_id = NULL WHERE approver_id = $1', [id]);
+        await client.query('DELETE FROM users WHERE id = $1', [id]);
+        await client.query('COMMIT');
     } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: '服务器错误' });
+        await client.query('ROLLBACK');
+        throw err;
+    } finally {
+        client.release();
     }
+    res.json({ message: '删除成功' });
 });
 
 module.exports = router;

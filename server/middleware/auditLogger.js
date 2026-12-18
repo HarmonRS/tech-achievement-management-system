@@ -78,6 +78,8 @@ const getActionDescription = (method, url) => {
  * 全局审计日志中间件
  * 记录所有 API 请求的操作人、IP、方法、URL 和 结果状态
  */
+const truncate = (value, limit) => value == null ? null : Array.from(String(value)).slice(0, limit).join('');
+
 const auditLogger = (req, res, next) => {
     // 记录请求开始时间
     const start = Date.now();
@@ -85,7 +87,7 @@ const auditLogger = (req, res, next) => {
     // 监听请求完成事件
     res.on('finish', async () => {
         const duration = Date.now() - start;
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        const clientIp = req.ip || req.socket.remoteAddress;
         const method = req.method;
         const url = req.originalUrl || req.url;
         const status = res.statusCode;
@@ -154,7 +156,8 @@ const auditLogger = (req, res, next) => {
         try {
             await db.query(
                 'INSERT INTO audit_logs (user_id, username, real_name, ip_address, method, url, description, status, duration) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-                [userId, username, realName, clientIp, method, safeUrl, description, status, duration]
+                [userId, truncate(username, 50), truncate(realName, 50), truncate(clientIp, 50),
+                    truncate(method, 10), safeUrl, truncate(description, 255), status, duration]
             );
         } catch (err) {
             // 数据库写入失败不应影响主流程，仅记录错误

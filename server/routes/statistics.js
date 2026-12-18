@@ -20,7 +20,7 @@ router.get('/', verifyToken, async (req, res) => {
         }
 
         // 1. 按类型统计 (雷达图) - 仅统计已通过
-        const typeStats = await db.query(`
+        const typeStatsQuery = db.query(`
             SELECT type, COUNT(*) as count 
             FROM achievements 
             WHERE ${approvedCondition}
@@ -28,7 +28,7 @@ router.get('/', verifyToken, async (req, res) => {
         `);
 
         // 2. 按状态统计 (饼图) - 管理员看全量，用户看已通过
-        const statusStats = await db.query(`
+        const statusStatsQuery = db.query(`
             SELECT status, COUNT(*) as count 
             FROM achievements 
             WHERE ${allStatusCondition}
@@ -37,7 +37,7 @@ router.get('/', verifyToken, async (req, res) => {
 
         // 3. 按部门统计成果总数 (部门排名) - 仅统计已通过
         // 口径：每条成果只归属一个部门（优先首个非院领导部门，否则回退首个部门）
-        const departmentStats = await db.query(`
+        const departmentStatsQuery = db.query(`
             WITH leader_depts AS (
                 SELECT name FROM dict_leader_departments
             ),
@@ -82,7 +82,7 @@ router.get('/', verifyToken, async (req, res) => {
         `);
 
         // 4. 部门成果种类交叉统计 (堆叠柱状图) - 仅统计已通过
-        const deptTypeStats = await db.query(`
+        const deptTypeStatsQuery = db.query(`
             WITH leader_depts AS (
                 SELECT name FROM dict_leader_departments
             ),
@@ -135,7 +135,7 @@ router.get('/', verifyToken, async (req, res) => {
 
         // 5. 全单位月度趋势统计 (累计折线图) - 仅统计已通过
         // 前端会进行累计计算，后端只需返回每月增量
-        const trendStats = await db.query(`
+        const trendStatsQuery = db.query(`
             SELECT TO_CHAR(achievement_date, 'YYYY-MM') as month, COUNT(*) as count
             FROM achievements
             WHERE ${approvedCondition} AND achievement_date IS NOT NULL
@@ -145,7 +145,7 @@ router.get('/', verifyToken, async (req, res) => {
 
         // 6. 各部门月度趋势统计 (累计面积图) - 仅统计已通过
         // 前端会进行累计计算，后端只需返回每月增量
-        const deptTrendStats = await db.query(`
+        const deptTrendStatsQuery = db.query(`
             WITH leader_depts AS (
                 SELECT name FROM dict_leader_departments
             ),
@@ -196,7 +196,7 @@ router.get('/', verifyToken, async (req, res) => {
 
         // 7. 按部门统计“独立完成 / 合作项目”
         // 当前口径下每条成果仅归属一个部门，因此合作计数恒为 0。
-        const projectModeStats = await db.query(`
+        const projectModeStatsQuery = db.query(`
             WITH leader_depts AS (
                 SELECT name FROM dict_leader_departments
             ),
@@ -243,6 +243,16 @@ router.get('/', verifyToken, async (req, res) => {
             GROUP BY ds.department
             ORDER BY total_count DESC, ds.department
         `);
+
+        const [typeStats, statusStats, departmentStats, deptTypeStats, trendStats, deptTrendStats, projectModeStats] = await Promise.all([
+            typeStatsQuery,
+            statusStatsQuery,
+            departmentStatsQuery,
+            deptTypeStatsQuery,
+            trendStatsQuery,
+            deptTrendStatsQuery,
+            projectModeStatsQuery
+        ]);
 
         res.json({
             byType: typeStats.rows,

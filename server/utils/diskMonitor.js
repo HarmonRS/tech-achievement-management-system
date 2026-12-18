@@ -34,9 +34,11 @@ const getDiskSpace = async (directoryPath) => {
 
 const checkDiskSpace = async () => {
     try {
-        // 1. 获取上传目录绝对路径
+        // 1. 获取上传目录绝对路径（相对路径与 server/index.js 保持一致，基于 server 目录解析）
         const uploadDir = process.env.UPLOAD_DIR || 'uploads';
-        const absolutePath = path.resolve(uploadDir);
+        const absolutePath = path.isAbsolute(uploadDir)
+            ? uploadDir
+            : path.resolve(__dirname, '..', uploadDir);
 
         // 目录不存在时，回退到所在盘符根目录进行检测
         let targetPath = absolutePath;

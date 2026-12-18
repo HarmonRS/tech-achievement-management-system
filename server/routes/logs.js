@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { pagination } = require('../utils/validation');
 const db = require('../db');
 const { verifyToken, isSystemAdmin } = require('../middleware/auth');
 
@@ -16,8 +17,8 @@ router.get('/descriptions', verifyToken, isSystemAdmin, async (req, res) => {
 
 // 获取系统日志 (超管 + 维护员)
 router.get('/', verifyToken, isSystemAdmin, async (req, res) => {
-    const { page = 1, limit = 20, username, startDate, endDate, description } = req.query;
-    const offset = (page - 1) * limit;
+    const { username, startDate, endDate, description } = req.query;
+    const { page, limit, offset } = pagination(req.query, 20, 200);
 
     let query = 'SELECT * FROM audit_logs WHERE 1=1';
     let countQuery = 'SELECT COUNT(*) FROM audit_logs WHERE 1=1';
@@ -36,12 +37,9 @@ router.get('/', verifyToken, isSystemAdmin, async (req, res) => {
     }
 
     if (endDate) {
-        // 结束日期通常需要加一天或者设为当天的 23:59:59，这里假设前端传的是日期字符串
-        // 简单处理：如果传的是 YYYY-MM-DD，则数据库比较时会自动转为 00:00:00，所以可能需要处理
-        // 这里假设前端传的是完整时间或者后端直接比较
         query += ` AND created_at <= $${params.length + 1}`;
         countQuery += ` AND created_at <= $${params.length + 1}`;
-        params.push(endDate);
+        params.push(/^\d{4}-\d{2}-\d{2}$/.test(endDate) ? endDate + ' 23:59:59.999' : endDate);
     }
 
     if (description) {
@@ -61,7 +59,7 @@ router.get('/', verifyToken, isSystemAdmin, async (req, res) => {
         res.json({
             logs: result.rows,
             total,
-            page: parseInt(page),
+            page,
             totalPages: Math.ceil(total / limit)
         });
     } catch (err) {

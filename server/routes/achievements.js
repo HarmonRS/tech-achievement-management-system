@@ -5,13 +5,23 @@ const path = require('path');
 const fs = require('fs');
 const archiver = require('archiver');
 const contentDisposition = require('content-disposition');
-const FileType = require('file-type');
+const { validateId } = require('../utils/validation');
+const { getUploadRootDir, findFile, cleanupUploadedFiles, removeStoredFiles } = require('../utils/uploadPaths');
+const {
+    sanitizeZipSegment, uniqueZipEntry, escapeCsvCell, validateUploadedFiles,
+    allowedExtensions, parseAchievementInput, processContributors
+} = require('../utils/achievementHelpers');
+
 const db = require('../db');
 const logger = require('../utils/logger');
 const { verifyToken, isAdmin, isSuperAdmin } = require('../middleware/auth');
 
+router.param('id', validateId);
+router.param('attachmentId', validateId);
+
 // 各成果类型对应的详情表（新增类型时在此登记，避免动态拼接表名导致的查询失败）
 const DETAIL_TABLE_BY_TYPE = {
+    __proto__: null,
     paper: 'achievement_paper',
     project: 'achievement_project',
     award: 'achievement_award',
@@ -147,74 +157,6 @@ const resolveAssignedDepartmentsFromContributors = async (client, contributors =
 };
 
 
-const getSearchPaths = () => {
-    const paths = [];
-    
-    // 1. 涓荤洰褰?
-    const mainDir = process.env.UPLOAD_DIR || 'uploads';
-    paths.push(path.isAbsolute(mainDir) ? mainDir : path.join(__dirname, '..', mainDir));
-    
-    // 2. 备用目录
-    if (process.env.UPLOAD_FALLBACK_DIRS) {
-        const fallbacks = process.env.UPLOAD_FALLBACK_DIRS.split(',').map(p => p.trim()).filter(p => p);
-        fallbacks.forEach(p => {
-            const absPath = path.isAbsolute(p) ? p : path.join(__dirname, '..', p);
-            // 閬垮厤閲嶅
-            if (!paths.includes(absPath)) {
-                paths.push(absPath);
-            }
-        });
-    }
-
-    // 3. 榛樿 uploads 鐩綍 (鑷姩鍏滃簳)
-
-    const defaultUploads = path.join(__dirname, '..', 'uploads');
-    const isDefaultIncluded = paths.some(p => path.resolve(p) === path.resolve(defaultUploads));
-    
-    if (!isDefaultIncluded) {
-        paths.push(defaultUploads);
-    }
-    
-    return paths;
-};
-
-
-const findFile = (relativePath) => {
-    const searchPaths = getSearchPaths();
-    for (const rootDir of searchPaths) {
-
-
-        const fullPath = path.join(rootDir, relativePath);
-        if (fs.existsSync(fullPath)) {
-            return fullPath;
-        }
-    }
-    return null;
-};
-
-
-const getUploadRootDir = () => {
-    const uploadDir = process.env.UPLOAD_DIR || 'uploads';
-    if (path.isAbsolute(uploadDir)) {
-        return uploadDir;
-    } else {
-        return path.join(__dirname, '..', uploadDir);
-    }
-};
-
-const cleanupUploadedFiles = (files = []) => {
-    for (const file of files) {
-        if (!file || !file.path) continue;
-        try {
-            if (fs.existsSync(file.path)) {
-                fs.unlinkSync(file.path);
-            }
-        } catch (e) {
-            logger.warn(`Failed to cleanup uploaded file: ${file.path}`);
-        }
-    }
-};
-
 // 上传文件名还原：部分客户端提交的中文名会被按 latin1 解析
 const decodeOriginalName = (originalName) => {
     if (!/[^\u0000-\u00ff]/.test(originalName)) {
@@ -244,8 +186,9 @@ const parseJsonArray = (value) => {
 
 // 附件 ID 列表：只保留正整数
 const parseIdList = (value) => parseJsonArray(value)
-    .map(v => parseInt(v, 10))
-    .filter(v => Number.isInteger(v) && v > 0);
+    .filter(v => ['string', 'number'].includes(typeof v) && /^[1-9]\d*$/.test(v))
+    .map(Number)
+    .filter(v => v <= 2147483647);
 
 // 查重：按成果类型取唯一性字段；重复检查一律排除已驳回记录，编辑时用 excludeId 排除自身
 const buildDuplicateCheck = ({ type, name, achievement_date, details = {}, excludeId = null }) => {
@@ -309,7 +252,7 @@ const ensureAuditHistoryTable = async (retries = 3) => {
 };
 ensureAuditHistoryTable();
 
-// 閰嶇疆 Multer 鐢ㄤ簬鏂囦欢涓婁紶
+// 配置附件上传
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
         const uploadRoot = getUploadRootDir();
@@ -331,17 +274,6 @@ const storage = multer.diskStorage({
     }
 });
 
-// 文件类型白名单
-const allowedExtensions = [
-    '.pdf', 
-    '.doc', '.docx', 
-    '.xls', '.xlsx', 
-    '.ppt', '.pptx', 
-    '.txt', 
-    '.jpg', '.jpeg', '.png', 
-    '.zip', '.rar', '.7z'
-];
-
 const MAX_UPLOAD_FILE_SIZE = Number(process.env.UPLOAD_MAX_FILE_SIZE || 50 * 1024 * 1024);
 const MAX_UPLOAD_FILES = Number(process.env.UPLOAD_MAX_FILES || 20);
 
@@ -353,7 +285,7 @@ const upload = multer({
     },
     fileFilter: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
-        if (allowedExtensions.includes(ext)) {
+        if (allowedExtensions.has(ext)) {
             cb(null, true);
         } else {
             cb(new Error(`Unsupported file type (${ext}).`));
@@ -361,93 +293,37 @@ const upload = multer({
     }
 });
 
-// PUT 同样需要接收附件（编辑时可增删附件），统一包一层处理上传错误
+// Both create and edit must validate the complete upload before opening a transaction.
 const uploadAny = (req, res, next) => {
-    upload.any()(req, res, (err) => {
+    upload.any()(req, res, async (err) => {
         if (err) {
-            cleanupUploadedFiles(req.files || []);
-            return res.status(400).json({ message: err.message });
+            cleanupUploadedFiles(req.files);
+            return res.status(400).json({ message: '附件类型、大小或数量不符合要求' });
+        }
+        try {
+            req.achievementInput = parseAchievementInput(req.body);
+        } catch {
+            cleanupUploadedFiles(req.files);
+            return res.status(400).json({ message: 'details 或 contributors 字段格式错误' });
+        }
+        try {
+            await validateUploadedFiles(req.files);
+        } catch (error) {
+            logger.warn(`文件校验失败: ${error.message}`);
+            return res.status(400).json({ message: '附件内容无效或与扩展名不匹配' });
         }
         next();
     });
 };
 
-
-router.post('/', verifyToken, (req, res, next) => {
-    upload.any()(req, res, async (err) => {
-        if (err) {
-            cleanupUploadedFiles(req.files || []);
-            return res.status(400).json({ message: err.message });
-        }
-
-
-        if (req.files && req.files.length > 0) {
-            for (const file of req.files) {
-                try {
-                    const fileType = await FileType.fromFile(file.path);
-
-
-                    const ext = path.extname(file.originalname).toLowerCase();
-                    
-                    // 允许的 MIME 类型前缀
-                    const allowedMimes = [
-                        'image/', 
-                        'application/pdf', 
-                        'application/msword', 
-                        'application/vnd.openxmlformats-officedocument',
-                        'application/vnd.ms-excel',
-                        'application/vnd.ms-powerpoint',
-                        'application/zip',
-                        'application/x-zip-compressed',
-                        'application/x-rar-compressed',
-                        'application/x-7z-compressed'
-                    ];
-
-
-                    if (fileType && !allowedMimes.some(mime => fileType.mime.startsWith(mime))) {
-                        // 鍒犻櫎闈炴硶鏂囦欢
-                        cleanupUploadedFiles(req.files || []);
-                        return res.status(400).json({ message: `File type not allowed: ${file.originalname} (${fileType.mime})` });
-                    }
-                    
-
-                    if (fileType && (fileType.mime === 'application/x-msdownload' || fileType.mime === 'application/x-executable')) {
-                        cleanupUploadedFiles(req.files || []);
-                        return res.status(400).json({ message: `检测到非法可执行文件: ${file.originalname}` });
-                    }
-
-                } catch (checkErr) {
-                    console.error('文件类型检查失败:', checkErr);
-
-                }
-            }
-        }
-        next();
-    });
-}, async (req, res) => {
-    if (!req.body || !req.body.type) {
-        cleanupUploadedFiles(req.files || []);
-        return res.status(400).json({ message: '请求参数错误：缺少成果类型(type)' });
+router.post('/', verifyToken, uploadAny, async (req, res) => {
+    const type = req.body?.type;
+    if (typeof type !== 'string' || !Object.hasOwn(DETAIL_TABLE_BY_TYPE, type)) {
+        cleanupUploadedFiles(req.files);
+        return res.status(400).json({ message: '缺少或不支持的成果类型(type)' });
     }
-    const { type, details, name, contributors, achievement_date, remarks } = req.body; 
-    
-    let parsedDetails = {};
-    let parsedContributors = [];
+    const { parsedDetails, parsedContributors, name, achievement_date, remarks } = req.achievementInput;
 
-    try {
-        parsedDetails = typeof details === 'string' ? JSON.parse(details) : (details || {});
-    } catch (e) {
-        cleanupUploadedFiles(req.files || []);
-        return res.status(400).json({ message: 'details 字段格式错误（应为 JSON）' });
-    }
-
-    try {
-        parsedContributors = typeof contributors === 'string' ? JSON.parse(contributors) : (contributors || []);
-    } catch (e) {
-        cleanupUploadedFiles(req.files || []);
-        return res.status(400).json({ message: 'contributors 字段格式错误（应为 JSON）' });
-    }
-    
     if (type === 'report') {
         if ((parsedDetails.approver_id === undefined || parsedDetails.approver_id === null || parsedDetails.approver_id === '') && req.body?.approver_id) {
             const approverId = Number(req.body.approver_id);
@@ -507,11 +383,13 @@ router.post('/', verifyToken, (req, res, next) => {
     const userId = req.user.id;
     const files = req.files || [];
 
-    const client = await db.pool.connect();
+    let client;
+    let committed = false;
     try {
+        client = await db.pool.connect();
         await client.query('BEGIN');
 
-        // --- 鏌ラ噸閫昏緫 ---
+        // 成果查重
         const { sql: duplicateCheckQuery, params: duplicateCheckParams } = buildDuplicateCheck({
             type,
             name,
@@ -532,40 +410,7 @@ router.post('/', verifyToken, (req, res, next) => {
         }
 
 
-        let processedContributors = parsedContributors.map(c => ({
-            ...c,
-            ranking: c.ranking ? parseInt(c.ranking) : null
-        }));
-
-        if (type === 'paper') {
-
-            const mainRoles = ['第一作者', '共同第一作者', '通讯作者', '共同通讯作者'];
-            processedContributors = processedContributors.map(c => ({
-                ...c,
-                isMain: mainRoles.includes(c.role)
-            }));
-        } else if (['project', 'transformation'].includes(type)) {
-
-        } else {
-
-            const rankings = processedContributors.map(c => c.ranking).filter(r => r !== null && !isNaN(r));
-            const minRanking = rankings.length > 0 ? Math.min(...rankings) : null;
-            
-            processedContributors = processedContributors.map(c => ({
-                ...c,
-                isMain: minRanking !== null && c.ranking === minRanking
-            }));
-        }
-
-        // 鎸夋帓鍚嶆帓搴?
-        processedContributors.sort((a, b) => {
-            if (a.ranking && b.ranking) return a.ranking - b.ranking;
-            if (a.ranking) return -1;
-            if (b.ranking) return 1;
-            return 0;
-        });
-
-
+        const processedContributors = processContributors(type, parsedContributors);
         const main_contributors_str = processedContributors.filter(c => c.isMain).map(c => c.name).join(' ');
         const all_contributors_str = processedContributors.map(c => c.name).join(' ');
         const contributor_phones_str = processedContributors.map(c => c.phone).join(' ');
@@ -644,23 +489,8 @@ router.post('/', verifyToken, (req, res, next) => {
         // 插入多个附件
         const uploadRootDir = getUploadRootDir();
         for (const file of files) {
-            let originalName = file.originalname;
-            if (!/[^\u0000-\u00ff]/.test(originalName)) {
-                try {
-                    const decodedName = Buffer.from(originalName, 'latin1').toString('utf8');
-                    if (/[\u4e00-\u9fa5]/.test(decodedName)) {
-                        originalName = decodedName;
-                    }
-                } catch (e) {
-                    console.error('鏂囦欢鍚嶈浆鐮佸け璐?', e);
-                }
-            }
-            
-
-            let relativePath = path.relative(uploadRootDir, file.path);
-
-            relativePath = relativePath.split(path.sep).join('/');
-
+            const originalName = decodeOriginalName(file.originalname);
+            const relativePath = path.relative(uploadRootDir, file.path).split(path.sep).join('/');
             await client.query(
                 'INSERT INTO achievement_attachments (achievement_id, file_name, file_path) VALUES ($1, $2, $3)',
                 [achievementId, originalName, relativePath]
@@ -668,18 +498,20 @@ router.post('/', verifyToken, (req, res, next) => {
         }
 
         await client.query('COMMIT');
-        
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        committed = true;
+
+        const clientIp = req.ip || req.socket.remoteAddress;
         logger.info(`用户 ${req.user.username} 上传了新成果: ${name} (类型: ${type}, ID: ${achievementId}) (IP: ${clientIp})`);
         
         res.status(201).json({ message: '上传成功', id: achievementId });
     } catch (err) {
-        await client.query('ROLLBACK');
+        if (committed) throw err;
         cleanupUploadedFiles(files);
+        await client?.query('ROLLBACK');
         console.error(err);
         res.status(500).json({ message: 'Server error' });
     } finally {
-        client.release();
+        client?.release();
     }
 });
 
@@ -702,7 +534,7 @@ const buildExportQuery = (params) => {
             -- Monograph
             am.publisher, am.isbn,
             -- Report
-            ar.report_type, ar.recipient,
+            ar.report_type, ar.recipient, ar.approver_name,
             -- Patent
             apat.patent_no, apat.patent_type, apat.assignee,
             -- Transformation
@@ -752,101 +584,92 @@ const buildExportQuery = (params) => {
 };
 
 
+function buildCsv(rows) {
+    const header = Object.keys(rows[0]).map(escapeCsvCell).join(',');
+    const lines = rows.map(row => Object.values(row).map(escapeCsvCell).join(','));
+    return '\uFEFF' + header + '\n' + lines.join('\n');
+}
+
 router.get('/export/csv', verifyToken, isSuperAdmin, async (req, res) => {
     try {
         const { query, sqlParams } = buildExportQuery(req.query);
         const result = await db.query(query, sqlParams);
         const leaderDeptSet = await getLeaderDepartmentSet();
-        const rows = result.rows.map((row) => normalizeAchievementDepartments(row, leaderDeptSet));
-        
-        if (rows.length === 0) return res.status(404).json({ message: '没有可导出的数据' });
-
-        // 处理 CSV 内容
-        const header = Object.keys(rows[0]).join(',');
-        const csvData = rows.map(row => {
-            return Object.values(row).map(val => {
-                if (val === null || val === undefined) return '';
-
-                const strVal = String(val);
-                if (strVal.includes(',') || strVal.includes('\n') || strVal.includes('"')) {
-                    return `"${strVal.replace(/"/g, '""')}"`;
-                }
-                return strVal;
-            }).join(',');
-        }).join('\n');
-        
-
-        const bom = '\uFEFF';
-        const fullCsv = bom + header + '\n' + csvData;
+        const rows = result.rows.map(row => normalizeAchievementDepartments(row, leaderDeptSet));
+        if (!rows.length) return res.status(404).json({ message: '没有可导出的数据' });
 
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', 'attachment; filename=achievements_export.csv');
-        res.status(200).send(fullCsv);
+        res.status(200).send(buildCsv(rows));
     } catch (err) {
-        console.error(err);
+        logger.error(err.stack || String(err));
         res.status(500).json({ message: '导出失败' });
     }
 });
 
-// 5. 瀵煎嚭鍘嬬缉鍖?(鍖呭惈绛涢€夊悗鐨勬暟鎹〃鍜岄檮浠?
-router.get('/export/zip', verifyToken, isSuperAdmin, async (req, res) => {
+async function sendZip(res, filename, populate) {
     const archive = archiver('zip', { zlib: { level: 9 } });
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename=achievements_export.zip');
-
-    archive.on('error', (err) => { 
-        if (!res.headersSent) res.status(500).send({ error: err.message });
+    let failed = false;
+    function fail(err) {
+        if (failed) return;
+        failed = true;
+        logger.error(err.stack || String(err));
+        archive.unpipe(res);
+        archive.abort();
+        if (res.headersSent || res.destroyed) return res.destroy();
+        res.removeHeader('Content-Disposition');
+        res.removeHeader('Content-Type');
+        res.status(500).json({ message: '压缩失败' });
+    }
+    archive.on('error', fail);
+    res.once('close', () => {
+        if (!res.writableEnded) archive.abort();
     });
-    archive.pipe(res);
-
     try {
-        // 1. 鑾峰彇绛涢€夊悗鐨勬暟鎹?
-        const { query, sqlParams } = buildExportQuery(req.query);
-        const resultData = await db.query(query, sqlParams);
-        const leaderDeptSet = await getLeaderDepartmentSet();
-        const normalizedRows = resultData.rows.map((row) => normalizeAchievementDepartments(row, leaderDeptSet));
-        
-        if (normalizedRows.length > 0) {
-            // 鐢熸垚 CSV
-            const header = Object.keys(normalizedRows[0]).join(',');
-            const csvData = normalizedRows.map(row => {
-                return Object.values(row).map(val => {
-                    if (val === null || val === undefined) return '';
-                    const strVal = String(val);
-                    if (strVal.includes(',') || strVal.includes('\n') || strVal.includes('"')) {
-                        return `"${strVal.replace(/"/g, '""')}"`;
-                    }
-                    return strVal;
-                }).join(',');
-            }).join('\n');
-            const bom = '\uFEFF';
-            archive.append(bom + header + '\n' + csvData, { name: 'achievements_list.csv' });
-
-            // 2. 获取相关附件
-            const achievementIds = normalizedRows.map(r => r.id);
-            if (achievementIds.length > 0) {
-                const fileQuery = 'SELECT aa.file_path, aa.file_name, a.name as achievement_name, a.type FROM achievement_attachments aa JOIN achievements a ON aa.achievement_id = a.id WHERE aa.achievement_id = ANY($1)';
-                const resultFiles = await db.query(fileQuery, [achievementIds]);
-
-                resultFiles.rows.forEach(row => {
-                    const filePath = findFile(row.file_path);
-                    if (filePath) {
-
-                        // 处理文件名中的非法字符
-                        const safeAchName = row.achievement_name.replace(/[\\/:*?"<>|]/g, '_');
-                        const archivePath = `${row.type}/${safeAchName}/${row.file_name}`;
-                        archive.file(filePath, { name: archivePath });
-                    }
-                });
-            }
-        } else {
-            archive.append('No data matched current filters.', { name: 'readme.txt' });
-        }
-
-        archive.finalize();
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', contentDisposition(filename));
+        archive.pipe(res);
+        populate(archive);
+        if (!failed) await archive.finalize();
     } catch (err) {
-        console.error(err);
+        fail(err);
+    }
+}
+
+function appendAttachments(archive, rows, grouped = false) {
+    const used = new Set();
+    for (const row of rows) {
+        const file = findFile(row.file_path);
+        if (!file) continue;
+        const directories = grouped ? [row.type, row.achievement_name] : [];
+        archive.file(file, { name: uniqueZipEntry(used, row.file_name, directories) });
+    }
+}
+
+router.get('/export/zip', verifyToken, isSuperAdmin, async (req, res) => {
+    try {
+        const { query, sqlParams } = buildExportQuery(req.query);
+        const result = await db.query(query, sqlParams);
+        const leaderDeptSet = await getLeaderDepartmentSet();
+        const rows = result.rows.map(row => normalizeAchievementDepartments(row, leaderDeptSet));
+        const attachments = rows.length ? await db.query(
+            `SELECT aa.file_path, aa.file_name, a.name AS achievement_name, a.type
+             FROM achievement_attachments aa JOIN achievements a ON aa.achievement_id = a.id
+             WHERE aa.achievement_id = ANY($1)`, [rows.map(row => row.id)]
+        ) : null;
+
+        await sendZip(res, 'achievements_export.zip', archive => {
+            if (!rows.length) {
+                archive.append('No data matched current filters.', { name: 'readme.txt' });
+                return;
+            }
+            archive.append(buildCsv(rows), { name: 'achievements_list.csv' });
+            appendAttachments(archive, attachments.rows, true);
+        });
+    } catch (err) {
+        logger.error(err.stack || String(err));
         if (!res.headersSent) res.status(500).json({ message: '压缩失败' });
+        else res.destroy();
     }
 });
 
@@ -873,11 +696,11 @@ router.get('/attachments/:id/download', verifyToken, async (req, res) => {
 
 
             if (attachment.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status)) {
-                // 鍏佽
+                // 允许提交人下载
             } else {
 
                 const userPhone = req.user.username;
-                const isContributor = achievement.contributors && Array.isArray(achievement.contributors) && achievement.contributors.some(c => c.phone === userPhone);
+                const isContributor = achievement.contributors && Array.isArray(achievement.contributors) && achievement.contributors.some(c => c?.phone === userPhone);
                 
 
                 if (!isContributor) return res.status(403).json({ message: '无权访问' });
@@ -901,46 +724,42 @@ router.get('/attachments/:id/download', verifyToken, async (req, res) => {
 
 router.get('/', verifyToken, async (req, res) => {
     const { type, status, keyword, startDate, endDate, scope, department } = req.query;
-    let query = 'SELECT a.*, u.username, u.real_name as submitter_name FROM achievements a JOIN users u ON a.user_id = u.id WHERE 1=1';
+    // 列表只返回标记。按类型检查对应详情，避免逐行查询或漏掉历史多部门中的待定项。
+    let query = `
+        SELECT a.*, u.username, u.real_name AS submitter_name,
+            (COALESCE('待定' = ANY(a.assigned_departments), false) OR
+             CASE a.type
+                WHEN 'paper' THEN EXISTS (SELECT 1 FROM achievement_paper d WHERE d.achievement_id = a.id AND '待定' IN (d.paper_type, d.first_unit))
+                WHEN 'project' THEN EXISTS (SELECT 1 FROM achievement_project d WHERE d.achievement_id = a.id AND '待定' IN (d.project_category, d.source))
+                WHEN 'award' THEN EXISTS (SELECT 1 FROM achievement_award d WHERE d.achievement_id = a.id AND '待定' IN (d.award_type, d.award_level, d.award_unit))
+                WHEN 'standard' THEN EXISTS (SELECT 1 FROM achievement_standard d WHERE d.achievement_id = a.id AND d.standard_type = '待定')
+                WHEN 'monograph' THEN EXISTS (SELECT 1 FROM achievement_monograph d WHERE d.achievement_id = a.id AND d.publisher = '待定')
+                WHEN 'transformation' THEN EXISTS (SELECT 1 FROM achievement_transformation d WHERE d.achievement_id = a.id AND d.project_category = '待定')
+                WHEN 'software' THEN EXISTS (SELECT 1 FROM achievement_software d WHERE d.achievement_id = a.id AND d.owner_unit = '待定')
+                WHEN 'forest_seed' THEN EXISTS (SELECT 1 FROM achievement_forest_seed d WHERE d.achievement_id = a.id AND d.cert_no_abbr = '待定')
+                ELSE false
+             END) AS has_data_issue
+        FROM achievements a JOIN users u ON a.user_id = u.id WHERE 1=1`;
     const params = [];
 
-
-    
-
-    let realName = req.user.real_name;
-    let userDept = null;
+    const userDept = req.user.department;
     let deptPhones = [];
-    
-    // 鏌ヨ鏈€鏂扮殑 real_name 鍜?department
-    const userRes = await db.query('SELECT real_name, department FROM users WHERE id = $1', [req.user.id]);
-    if (userRes.rows.length > 0) {
-        realName = userRes.rows[0].real_name;
-        userDept = userRes.rows[0].department;
-    }
-
-    const phonePattern = '(^|[[:space:],])' + req.user.username + '([[:space:],]|$)';
-    const namePattern = realName || '__NO_NAME__';
-    const phoneParam = phonePattern;
-    const nameParam = namePattern;
-
-
-
     const contributorJsonParam = JSON.stringify([{ phone: req.user.username }]);
 
     if (scope === 'my') {
-        // 銆愭垜鐨勬垚鏋溿€戣鍥?
+        // 我的成果
 
 
         query += ` AND ((a.contributors @> $${params.length + 1}) OR (a.user_id = $${params.length + 2} AND a.status IN ('pending', 'rejected')))`;
         params.push(contributorJsonParam);
         params.push(req.user.id);
     } else {
-        // 銆愭垚鏋滃叕绀恒€戣鍥?(榛樿)
+        // 成果公示
         if (req.user.role === 'maintainer') {
 
             return res.status(403).json({ message: '无权访问' });
         } else if (req.user.role === 'admin' || req.user.role === 'super_admin') {
-            // 绠＄悊鍛?& 瓒呯骇绠＄悊鍛橈細
+            // 管理员可查看全部成果
 
         } else if (req.user.role === 'senior_user') {
 
@@ -950,17 +769,12 @@ router.get('/', verifyToken, async (req, res) => {
             params.push(req.user.id);
         } else if (req.user.role === 'intermediate_user') {
 
-            // 1. 涓庢垜鐩稿叧 (contributors @> myPhone)
-
-
-            
-
             if (userDept) {
                 const deptUsersRes = await db.query('SELECT username FROM users WHERE department = $1', [userDept]);
                 deptPhones = deptUsersRes.rows.map(u => u.username);
             }
 
-            // 1. 涓庢垜鐩稿叧
+            // 本人参与的成果
             const relatedCondition = `(a.contributors @> $${params.length + 1})`;
             params.push(contributorJsonParam);
 
@@ -977,7 +791,8 @@ router.get('/', verifyToken, async (req, res) => {
                         OR
                         EXISTS (
                             SELECT 1 
-                            FROM jsonb_array_elements(a.contributors) c 
+                            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.contributors) = 'array'
+                                THEN a.contributors ELSE '[]'::jsonb END) c
                             WHERE c->>'phone' = ANY($${params.length + 2})
                         )
                     )
@@ -989,9 +804,7 @@ router.get('/', verifyToken, async (req, res) => {
             query += ` AND (${relatedCondition} OR ${myPendingCondition} OR ${deptExtendedCondition})`;
         } else {
 
-
-            
-            // 1. 涓庢垜鐩稿叧
+            // 本人参与的成果
             const relatedCondition = `(a.contributors @> $${params.length + 1})`;
             params.push(contributorJsonParam);
             
@@ -1041,29 +854,7 @@ router.get('/', verifyToken, async (req, res) => {
         const result = await db.query(query, params);
         const leaderDeptSet = await getLeaderDepartmentSet();
         
-        // 妫€鏌ユ暟鎹槸鍚﹀寘鍚?'寰呭畾' 鍐呭
-        let rows = result.rows.map(row => {
-            const normalizedRow = normalizeAchievementDepartments(row, leaderDeptSet);
-            let hasIssue = false;
-            
-            // 1. 妫€鏌ュ綊灞為儴闂?
-            if (normalizedRow.assigned_departments && normalizedRow.assigned_departments.includes('寰呭畾')) hasIssue = true;
-            
-            // 2. 检查各类型特有字段
-            const checkFields = [
-                normalizedRow.paper_type, normalizedRow.first_unit, // paper
-                normalizedRow.project_category, normalizedRow.project_source, // project
-                normalizedRow.award_type, normalizedRow.award_level, normalizedRow.award_unit, // award
-                normalizedRow.standard_type, // standard
-                normalizedRow.publisher, // monograph
-                normalizedRow.trans_project_category, // transformation
-                normalizedRow.owner_unit // software
-            ];
-            
-            if (checkFields.some(val => val === '寰呭畾')) hasIssue = true;
-            
-            return { ...normalizedRow, has_data_issue: hasIssue };
-        });
+        let rows = result.rows.map(row => normalizeAchievementDepartments(row, leaderDeptSet));
 
         const getOwnerDepartment = (row) => {
             const depts = Array.isArray(row?.assigned_departments) ? row.assigned_departments : [];
@@ -1109,10 +900,8 @@ router.get('/', verifyToken, async (req, res) => {
     }
 });
 
-
-
 router.get('/validate', verifyToken, async (req, res) => {
-    // 鏉冮檺妫€鏌?
+    // 权限检查
     if (req.user.role !== 'super_admin') {
         return res.status(403).json({ message: '无权访问' });
     }
@@ -1154,11 +943,11 @@ router.get('/validate', verifyToken, async (req, res) => {
         const userMap = new Map(); // username -> { real_name, dept_status }
         usersRes.rows.forEach(u => userMap.set(u.username, { real_name: u.real_name, dept_status: u.dept_status }));
 
-        // 3. 鑾峰彇鎵€鏈夐儴闂ㄦ暟鎹?(鐢ㄤ簬姣斿)
+        // 获取部门列表
         const deptsRes = await db.query('SELECT name FROM departments');
         const deptSet = new Set(deptsRes.rows.map(d => d.name));
 
-        // 4. 鑾峰彇鎵€鏈夊瓧鍏歌〃鏁版嵁 (鐢ㄤ簬姣斿)
+        // 获取字典列表
         const dicts = {
             orgs: new Set((await db.query('SELECT name FROM dict_organizations')).rows.map(r => r.name)),
             awardTypes: new Set((await db.query('SELECT name FROM dict_award_types')).rows.map(r => r.name)),
@@ -1173,12 +962,12 @@ router.get('/validate', verifyToken, async (req, res) => {
 
         for (const ach of achievements) {
             const errors = [];
-            const contributors = ach.contributors || [];
-            const assignedDepts = ach.assigned_departments || [];
+            const contributors = Array.isArray(ach.contributors) ? ach.contributors : [];
+            const assignedDepts = Array.isArray(ach.assigned_departments) ? ach.assigned_departments : [];
 
 
             for (const c of contributors) {
-                if (c.phone) {
+                if (c?.phone) {
                     const userInfo = userMap.get(c.phone);
                     if (!userInfo) {
                         errors.push(`完成人 ${c.name}(${c.phone}) 在用户表中不存在`);
@@ -1188,7 +977,7 @@ router.get('/validate', verifyToken, async (req, res) => {
                 }
             }
 
-            // 4.2 鏍￠獙閮ㄩ棬
+            // 4.2 校验部门
             for (const dept of assignedDepts) {
                 if (!deptSet.has(dept)) {
                     errors.push(`归属部门 '${dept}' 在部门表中不存在`);
@@ -1214,6 +1003,9 @@ router.get('/validate', verifyToken, async (req, res) => {
                     break;
                 case 'transformation':
                     if (ach.trans_project_category && !dicts.projectCats.has(ach.trans_project_category)) errors.push(`trans_project_category '${ach.trans_project_category}' not found in dictionary`);
+                    break;
+                case 'software':
+                    if (ach.owner_unit && !dicts.orgs.has(ach.owner_unit)) errors.push(`owner_unit '${ach.owner_unit}' not found in organization dictionary`);
                     break;
                 case 'forest_seed':
                     if (ach.forest_seed_cert_no_abbr && !dicts.forestSeedAbbrs.has(ach.forest_seed_cert_no_abbr)) errors.push(`cert_no_abbr '${ach.forest_seed_cert_no_abbr}' not found in dictionary`);
@@ -1249,48 +1041,26 @@ router.get('/:id', verifyToken, async (req, res) => {
         const leaderDeptSet = await getLeaderDepartmentSet();
         const normalizedAchievement = normalizeAchievementDepartments(achievement, leaderDeptSet);
 
-        const isSystemAdmin = ['admin', 'super_admin'].includes(req.user.role);
-        
-        if (!isSystemAdmin) {
+        const { role, department, username } = req.user;
+        const contributors = Array.isArray(achievement.contributors) ? achievement.contributors : [];
+        const phones = contributors.map(c => String(c?.phone || '').trim()).filter(Boolean);
+        let canView = ['admin', 'super_admin'].includes(role) || phones.includes(username) ||
+            (achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status));
 
-
-            if (achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status)) {
-
-            } else {
-
-                let userDept = null;
-                
-
-                const userRes = await db.query('SELECT department FROM users WHERE id = $1', [req.user.id]);
-                if (userRes.rows.length > 0) {
-                    userDept = userRes.rows[0].department;
-                }
-                
-                const userPhone = req.user.username;
-                const isContributor = achievement.contributors && Array.isArray(achievement.contributors) && achievement.contributors.some(c => c.phone === userPhone);
-                
-                if (isContributor) {
-
-                } else {
-
-                    if (achievement.status === 'approved') {
-                        if (req.user.role === 'senior_user') {
-
-                        } else if (req.user.role === 'user') {
-
-                            if (!userDept || !normalizedAchievement.assigned_departments || !normalizedAchievement.assigned_departments.includes(userDept)) {
-                                return res.status(403).json({ message: '无权访问（非本部门成果）' });
-                            }
-                        } else {
-                            return res.status(403).json({ message: '无权访问' });
-                        }
-                    } else {
-
-                        return res.status(403).json({ message: '无权访问' });
-                    }
+        if (!canView && achievement.status === 'approved') {
+            canView = role === 'senior_user';
+            if (department && ['user', 'intermediate_user'].includes(role)) {
+                canView = normalizedAchievement.assigned_departments?.includes(department);
+                if (!canView && role === 'intermediate_user' && phones.length) {
+                    const match = await db.query(
+                        'SELECT 1 FROM users WHERE department = $1 AND username = ANY($2) LIMIT 1',
+                        [department, phones]
+                    );
+                    canView = match.rows.length > 0;
                 }
             }
         }
+        if (!canView) return res.status(403).json({ message: '无权访问' });
 
         // 详情表按白名单映射取，未知类型返回空详情而不是查询出错
         const detailTable = DETAIL_TABLE_BY_TYPE[achievement.type];
@@ -1327,25 +1097,31 @@ router.get('/:id', verifyToken, async (req, res) => {
 
 router.post('/audit/:id', verifyToken, isAdmin, async (req, res) => {
     const { id } = req.params;
-    const { status, audit_comment } = req.body;
+    const { status, audit_comment } = req.body || {};
+    if (!['approved', 'rejected'].includes(status)) {
+        return res.status(400).json({ message: '无效的审核状态' });
+    }
 
     const client = await db.pool.connect();
     try {
         await client.query('BEGIN');
-
-
-        if (req.user.role === 'admin') {
-            const checkRes = await client.query('SELECT contributor_phones FROM achievements WHERE id = $1', [id]);
-            const contributorPhones = checkRes.rows[0]?.contributor_phones || '';
-            const selfPhone = req.user.username;
-            const phonesArray = contributorPhones.split(/[ \t\n,]+/);
-            
-            if (phonesArray.includes(selfPhone)) {
-                await client.query('ROLLBACK');
-                return res.status(403).json({ message: 'Conflict-of-interest rule: you cannot audit achievements you contributed to.' });
-            }
+        const check = await client.query(
+            'SELECT user_id, status, contributor_phones FROM achievements WHERE id = $1 FOR UPDATE', [id]
+        );
+        const achievement = check.rows[0];
+        if (!achievement) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ message: '未找到该成果' });
         }
-
+        if (achievement.status !== 'pending') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: '仅待审核成果可以审核' });
+        }
+        const phones = String(achievement.contributor_phones || '').split(/[\s,，;；]+/);
+        if (achievement.user_id === req.user.id || phones.includes(req.user.username)) {
+            await client.query('ROLLBACK');
+            return res.status(403).json({ message: '不能审核本人提交或参与的成果' });
+        }
 
         await client.query(
             'UPDATE achievements SET status = $1, audit_comment = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3',
@@ -1361,7 +1137,7 @@ router.post('/audit/:id', verifyToken, isAdmin, async (req, res) => {
 
         await client.query('COMMIT');
         
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        const clientIp = req.ip || req.socket.remoteAddress;
         logger.info(`管理员 ${req.user.username} 审核了成果 ID ${id}: 状态变更为 ${status} (IP: ${clientIp})`);
         
         res.json({ message: status === 'rejected' ? '已驳回，原附件已保留，提交人可修改后重新提交审核' : '审核通过' });
@@ -1377,26 +1153,9 @@ router.post('/audit/:id', verifyToken, isAdmin, async (req, res) => {
 
 router.put('/:id', verifyToken, uploadAny, async (req, res) => {
     const { id } = req.params;
-    const { details, name, contributors, achievement_date, remarks } = req.body;
+    const { parsedDetails, parsedContributors, name, achievement_date, remarks } = req.achievementInput;
     const files = req.files || [];
-    const removedAttachmentIds = parseIdList(req.body.removed_attachment_ids);
-    let parsedDetails = details || {};
-    let parsedContributors = contributors || [];
-
-    try {
-        parsedDetails = typeof details === 'string' ? JSON.parse(details) : (details || {});
-    } catch (e) {
-        cleanupUploadedFiles(req.files || []);
-        return res.status(400).json({ message: 'details 字段格式错误（应为 JSON）' });
-    }
-
-    try {
-        parsedContributors = typeof contributors === 'string' ? JSON.parse(contributors) : (contributors || []);
-    } catch (e) {
-        cleanupUploadedFiles(req.files || []);
-        return res.status(400).json({ message: 'contributors 字段格式错误（应为 JSON）' });
-    }
-
+    const removedAttachmentIds = parseIdList(req.body?.removed_attachment_ids);
 
     const contributorKeySet = new Set();
     for (const c of parsedContributors) {
@@ -1410,11 +1169,13 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         if (contributorName && phone) contributorKeySet.add(contributorKey);
     }
 
-    const client = await db.pool.connect();
+    let client;
+    let committed = false;
     try {
+        client = await db.pool.connect();
         await client.query('BEGIN');
 
-        const baseRes = await client.query('SELECT type, user_id, status FROM achievements WHERE id = $1', [id]);
+        const baseRes = await client.query('SELECT type, user_id, status FROM achievements WHERE id = $1 FOR UPDATE', [id]);
         if (baseRes.rows.length === 0) {
             await client.query('ROLLBACK');
             cleanupUploadedFiles(files);
@@ -1422,7 +1183,7 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         }
         
         const achievement = baseRes.rows[0];
-        // ??????????????????
+        // 检查重复排名
         if (!['project', 'transformation'].includes(achievement.type)) {
             const rankingSet = new Set();
             for (const c of parsedContributors) {
@@ -1559,42 +1320,7 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         }
 
 
-        let processedContributors = parsedContributors.map(c => ({
-            ...c,
-            ranking: c.ranking ? parseInt(c.ranking) : null
-        }));
-
-        if (type === 'paper') {
-            const mainRoles = ['第一作者', '共同第一作者', '通讯作者', '共同通讯作者'];
-            processedContributors = processedContributors.map(c => ({
-                ...c,
-                isMain: mainRoles.includes(c.role)
-            }));
-        } else if (['project', 'transformation'].includes(type)) {
-
-        } else {
-            const rankings = processedContributors.map(c => c.ranking).filter(r => r !== null && !isNaN(r));
-            const minRanking = rankings.length > 0 ? Math.min(...rankings) : null;
-            
-            processedContributors = processedContributors.map(c => ({
-                ...c,
-                isMain: minRanking !== null && c.ranking === minRanking
-            }));
-        }
-
-        // 鎸夋帓鍚嶆帓搴?
-        processedContributors.sort((a, b) => {
-            if (a.ranking && b.ranking) return a.ranking - b.ranking;
-            if (a.ranking) return -1;
-            if (b.ranking) return 1;
-            return 0;
-        });
-
-
-        if (!processedContributors.some(c => c.isMain) && (type === 'paper' || ['project', 'transformation'].includes(type))) {
-            processedContributors = processedContributors.map(c => ({ ...c, isMain: true }));
-        }
-
+        const processedContributors = processContributors(type, parsedContributors);
         const main_contributors_str = processedContributors.filter(c => c.isMain).map(c => c.name).join(' ');
         const all_contributors_str = processedContributors.map(c => c.name).join(' ');
         const contributor_phones_str = processedContributors.map(c => c.phone).join(' ');
@@ -1610,20 +1336,13 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
 
         // 附件：先删记录，文件路径先攒起来，等事务提交后再删文件
         // 这样即使后面回滚，也不会出现“库里有记录、磁盘上文件已经没了”的脏状态
-        const filesToRemove = [];
+        let filesToRemove = [];
         if (removedAttachmentIds.length > 0) {
             const removedRes = await client.query(
-                'SELECT id, file_path FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
+                'DELETE FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[]) RETURNING file_path',
                 [id, removedAttachmentIds]
             );
-            for (const row of removedRes.rows) {
-                const filePath = findFile(row.file_path);
-                if (filePath) filesToRemove.push(filePath);
-            }
-            await client.query(
-                'DELETE FROM achievement_attachments WHERE achievement_id = $1 AND id = ANY($2::int[])',
-                [id, removedAttachmentIds]
-            );
+            filesToRemove = removedRes.rows;
         }
 
         const uploadRootDir = getUploadRootDir();
@@ -1650,17 +1369,11 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         }
 
         await client.query('COMMIT');
+        committed = true;
 
-        // 事务已提交，再清理磁盘文件
-        for (const filePath of filesToRemove) {
-            try {
-                fs.unlinkSync(filePath);
-            } catch (e) {
-                logger.warn(`删除附件文件失败: ${filePath}`);
-            }
-        }
+        removeStoredFiles(filesToRemove);
 
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        const clientIp = req.ip || req.socket.remoteAddress;
         logger.info(`用户 ${req.user.username} 修改了成果 ID ${id}${resubmitted ? '（已驳回，修改后重新提交审核）' : ''} (IP: ${clientIp})`);
 
         res.json({
@@ -1668,116 +1381,65 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
             status: resubmitted ? 'pending' : achievement.status
         });
     } catch (err) {
-        await client.query('ROLLBACK');
+        if (committed) throw err;
         cleanupUploadedFiles(files);
+        await client?.query('ROLLBACK');
         console.error(err);
         res.status(500).json({ message: 'Server error' });
     } finally {
-        client.release();
+        client?.release();
     }
 });
 
 
-// 删除单个附件（编辑页使用）：仅超级管理员，或提交人在待审核/已驳回状态下可删
-router.delete('/:id/attachments/:attachmentId', verifyToken, async (req, res) => {
+// 附件和整项删除均先锁定成果，提交成功后才清理磁盘文件。
+async function deleteAchievementOrAttachment(req, res) {
     const { id, attachmentId } = req.params;
-    try {
-        const baseRes = await db.query('SELECT user_id, status FROM achievements WHERE id = $1', [id]);
-        if (baseRes.rows.length === 0) return res.status(404).json({ message: '未找到该成果' });
-
-        const achievement = baseRes.rows[0];
-        let canDelete = false;
-        if (req.user.role === 'super_admin') {
-            canDelete = true;
-        } else if (achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status)) {
-            canDelete = true;
-        }
-
-        if (!canDelete) {
-            return res.status(403).json({ message: '无权删除附件（仅超级管理员，或成果提交人在待审核/已驳回状态下可删除）' });
-        }
-
-        const attRes = await db.query(
-            'SELECT id, file_path FROM achievement_attachments WHERE id = $1 AND achievement_id = $2',
-            [attachmentId, id]
-        );
-        if (attRes.rows.length === 0) return res.status(404).json({ message: '未找到该附件' });
-
-        const attachment = attRes.rows[0];
-        // 先删记录，再删文件：文件删失败最多留一个孤立文件，不会出现记录指向不存在的文件
-        await db.query('DELETE FROM achievement_attachments WHERE id = $1', [attachmentId]);
-
-        const filePath = findFile(attachment.file_path);
-        if (filePath) {
-            try {
-                fs.unlinkSync(filePath);
-            } catch (e) {
-                logger.warn(`删除附件文件失败: ${filePath}`);
-            }
-        }
-
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-        logger.info(`用户 ${req.user.username} 删除了成果 ID ${id} 的附件 ${attachmentId} (IP: ${clientIp})`);
-
-        res.json({ message: '附件已删除' });
-    } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: 'Server error' });
-    }
-});
-
-
-router.delete('/:id', verifyToken, async (req, res) => {
-    const { id } = req.params;
     const client = await db.pool.connect();
+    let files;
     try {
         await client.query('BEGIN');
-
-        const checkRes = await client.query('SELECT * FROM achievements WHERE id = $1', [id]);
-        if (checkRes.rows.length === 0) {
+        const result = await client.query('SELECT user_id, status FROM achievements WHERE id = $1 FOR UPDATE', [id]);
+        const achievement = result.rows[0];
+        if (!achievement) {
             await client.query('ROLLBACK');
             return res.status(404).json({ message: '未找到该成果' });
         }
-        
-        const achievement = checkRes.rows[0];
-        
-
-        let canDelete = false;
-        if (req.user.role === 'super_admin') {
-            canDelete = true;
-        } else if (achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status)) {
-            canDelete = true;
-        }
-
-        if (!canDelete) {
+        const isEditableOwner = achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status);
+        if (req.user.role !== 'super_admin' && !isEditableOwner) {
             await client.query('ROLLBACK');
             return res.status(403).json({ message: '无权删除（仅超级管理员，或成果提交人在待审核/已驳回状态下可删除）' });
         }
 
-        const filesRes = await client.query('SELECT file_path FROM achievement_attachments WHERE achievement_id = $1', [id]);
-        for (const row of filesRes.rows) {
-            const filePath = findFile(row.file_path);
-            if (filePath) {
-                try { fs.unlinkSync(filePath); } catch (e) {}
+        if (attachmentId) {
+            files = await client.query(
+                'DELETE FROM achievement_attachments WHERE id = $1 AND achievement_id = $2 RETURNING file_path',
+                [attachmentId, id]
+            );
+            if (!files.rows.length) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ message: '未找到该附件' });
             }
+        } else {
+            files = await client.query('SELECT file_path FROM achievement_attachments WHERE achievement_id = $1', [id]);
+            await client.query('DELETE FROM achievements WHERE id = $1', [id]);
         }
-
-        await client.query('DELETE FROM achievements WHERE id = $1', [id]);
-
         await client.query('COMMIT');
-        
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-        logger.info(`用户 ${req.user.username} 删除了成果 ID ${id} (IP: ${clientIp})`);
-        
-        res.json({ message: '删除成功，相关文件已清理' });
     } catch (err) {
         await client.query('ROLLBACK');
-        res.status(500).json({ message: 'Server error' });
+        throw err;
     } finally {
         client.release();
     }
-});
 
+    removeStoredFiles(files.rows);
+    const target = attachmentId ? `成果 ID ${id} 的附件 ${attachmentId}` : `成果 ID ${id}`;
+    logger.info(`用户 ${req.user.username} 删除了${target} (IP: ${req.ip})`);
+    res.json({ message: attachmentId ? '附件已删除' : '删除成功，相关文件已清理' });
+}
+
+router.delete('/:id/attachments/:attachmentId', verifyToken, deleteAchievementOrAttachment);
+router.delete('/:id', verifyToken, deleteAchievementOrAttachment);
 
 router.get('/:id/attachments/zip', verifyToken, async (req, res) => {
     const { id } = req.params;
@@ -1792,11 +1454,11 @@ router.get('/:id/attachments/zip', verifyToken, async (req, res) => {
         if (!isSystemAdmin) {
 
             if (achievement.user_id === req.user.id && ['pending', 'rejected'].includes(achievement.status)) {
-                // 鍏佽
+                // 允许提交人下载
             } else {
 
                 const userPhone = req.user.username;
-                const isContributor = achievement.contributors && Array.isArray(achievement.contributors) && achievement.contributors.some(c => c.phone === userPhone);
+                const isContributor = achievement.contributors && Array.isArray(achievement.contributors) && achievement.contributors.some(c => c?.phone === userPhone);
                 
                 if (!isContributor) {
                     return res.status(403).json({ message: '无权访问' });
@@ -1807,26 +1469,16 @@ router.get('/:id/attachments/zip', verifyToken, async (req, res) => {
         const attachmentsRes = await db.query('SELECT * FROM achievement_attachments WHERE achievement_id = $1', [id]);
         if (attachmentsRes.rows.length === 0) return res.status(404).json({ message: 'No attachments found for this achievement' });
 
-        const archive = archiver('zip', { zlib: { level: 9 } });
-        const zipName = `成果附件_${achievement.name || id}.zip`;
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', contentDisposition(zipName));
-
-        archive.pipe(res);
-
-        attachmentsRes.rows.forEach(file => {
-            const filePath = findFile(file.file_path);
-            if (filePath) archive.file(filePath, { name: file.file_name });
+        const zipName = '成果附件_' + sanitizeZipSegment(achievement.name || id) + '.zip';
+        await sendZip(res, zipName, archive => {
+            appendAttachments(archive, attachmentsRes.rows);
         });
-
-        archive.finalize();
     } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: '压缩失败' });
+        logger.error(err.stack || String(err));
+        if (!res.headersSent) res.status(500).json({ message: '压缩失败' });
+        else res.destroy();
     }
 });
 
 module.exports = router;
-
-
 

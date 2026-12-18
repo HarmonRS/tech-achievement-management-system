@@ -3,8 +3,9 @@ const db = require('../db');
 require('dotenv').config();
 
 const verifyToken = async (req, res, next) => {
-    // 优先从 Header 获取，如果没有则从 Query String 获取（用于下载接口）
-    const token = req.headers['authorization']?.split(' ')[1] || req.query.token;
+    // 仅从 Authorization Bearer Header 获取令牌，禁止通过 URL Query 传递 JWT
+    const authHeader = req.headers['authorization'] || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
 
     if (!token) {
         return res.status(401).json({ message: '未提供认证令牌' });
@@ -13,22 +14,32 @@ const verifyToken = async (req, res, next) => {
     try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
         
-        // 单点登录检查：比对 Token 中的版本号与数据库中的版本号
-        // 如果 Token 中没有 version (旧 Token)，视为 0
+        // 单点登录与实时权限检查：比对 Token 版本号并同步数据库最新角色与部门
         const tokenVersion = decoded.token_version || 0;
         
-        const result = await db.query('SELECT token_version FROM users WHERE id = $1', [decoded.id]);
+        const result = await db.query(
+            'SELECT id, username, role, real_name, department, token_version FROM users WHERE id = $1',
+            [decoded.id]
+        );
         if (result.rows.length === 0) {
             return res.status(401).json({ message: '用户不存在' });
         }
 
-        const dbVersion = result.rows[0].token_version || 0;
+        const dbUser = result.rows[0];
+        const dbVersion = dbUser.token_version || 0;
 
         if (tokenVersion !== dbVersion) {
-            return res.status(401).json({ message: '您的账号已在其他设备登录，请重新登录' });
+            return res.status(401).json({ message: '您的账号已在其他设备登录或权限已变更，请重新登录' });
         }
 
-        req.user = decoded;
+        req.user = {
+            id: dbUser.id,
+            username: dbUser.username,
+            role: dbUser.role,
+            real_name: dbUser.real_name,
+            department: dbUser.department,
+            token_version: dbVersion
+        };
         next();
     } catch (err) {
         if (err.name === 'TokenExpiredError') {

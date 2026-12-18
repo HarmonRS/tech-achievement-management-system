@@ -11,18 +11,26 @@ const { checkDiskSpace } = require('./utils/diskMonitor');
 require('dotenv').config();
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 5000;
 
 // 信任反向代理 (Nginx)
 // 必须设置此项，否则在 Nginx 后端运行时，req.ip 永远是 127.0.0.1，导致限流策略对所有用户生效（误伤）
 app.set('trust proxy', 1);
 
 // 中间件
+app.use((req, res, next) => {
+    res.set({
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+        'Referrer-Policy': 'strict-origin-when-cross-origin'
+    });
+    next();
+});
 app.use(cors({
     origin: process.env.CORS_ORIGIN || 'http://localhost:3000',
     credentials: true
 }));
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 // 定义脱敏的 URL token
 morgan.token('safe-url', (req) => {
@@ -137,14 +145,6 @@ app.use('/api/logs', logRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/ai-analysis', aiAnalysisRoutes);
 
-// 静态文件服务 (用于开发环境查看附件，生产环境建议用 Nginx)
-app.use('/uploads', express.static(absoluteUploadDir, {
-    setHeaders: (res, path) => {
-        // 强制下载，防止浏览器直接预览 HTML/SVG 等可能包含脚本的文件
-        res.setHeader('Content-Disposition', 'attachment');
-    }
-}));
-
 // 托管前端静态文件 (生产环境)
 const clientBuildPath = path.join(__dirname, '../client/build');
 if (fs.existsSync(clientBuildPath)) {
@@ -154,6 +154,14 @@ if (fs.existsSync(clientBuildPath)) {
         res.sendFile(path.join(clientBuildPath, 'index.html'));
     });
 }
+
+app.use((err, req, res, next) => {
+    logger.error(err.stack || String(err));
+    if (res.headersSent) return next(err);
+    const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 500 ? err.status : 500;
+    const message = status === 413 ? '请求内容过大' : status === 500 ? '服务器错误' : '请求无效';
+    res.status(status).json({ message });
+});
 
 // 尝试读取 SSL 证书 (用于 HTTPS)
 const keyPath = path.join(__dirname, 'server.key');

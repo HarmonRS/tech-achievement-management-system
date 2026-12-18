@@ -1,14 +1,31 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
+const crypto = require('node:crypto');
+const { validPassword } = require('../utils/validation');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
 const SmsClient = require('../utils/sms');
 const logger = require('../utils/logger');
 require('dotenv').config();
 
-// 内存存储验证码 (手机号 -> {code, expire, lastSentTime, ip})
+const CODE_TTL_MS = SmsClient.CODE_TTL_MINUTES * 60 * 1000;
 const verifyCodes = new Map();
+
+function consumeCode(phone, type, code) {
+    const record = verifyCodes.get(phone);
+    if (!record) return false;
+    if (Date.now() >= record.expire) {
+        verifyCodes.delete(phone);
+        return false;
+    }
+    if (record.type !== type || record.code !== code) {
+        if (++record.attempts >= 5) verifyCodes.delete(phone);
+        return false;
+    }
+    verifyCodes.delete(phone);
+    return true;
+}
 
 // 定时清理过期验证码 (每5分钟执行一次)
 setInterval(() => {
@@ -18,14 +35,17 @@ setInterval(() => {
             verifyCodes.delete(phone);
         }
     }
-}, 5 * 60 * 1000);
+}, CODE_TTL_MS).unref();
 
 // 发送验证码
 router.post('/send-code', async (req, res) => {
-    const { phoneNumber, type } = req.body; // type: 'register' | 'reset'
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const { phoneNumber, type } = req.body || {}; // type: 'register' | 'reset'
+    const clientIp = req.ip || req.socket.remoteAddress;
 
-    if (!/^1[3-9]\d{9}$/.test(phoneNumber)) {
+    if (!['register', 'reset'].includes(type)) {
+        return res.status(400).json({ message: '验证码类型错误' });
+    }
+    if (typeof phoneNumber !== 'string' || !/^1[3-9]\d{9}$/.test(phoneNumber)) {
         return res.status(400).json({ message: '手机号格式不正确' });
     }
 
@@ -55,12 +75,12 @@ router.post('/send-code', async (req, res) => {
             }
         }
 
-        const code = Math.floor(100000 + Math.random() * 900000).toString();
+        const code = crypto.randomInt(100000, 1000000).toString();
         await SmsClient.sendVerifyCode(phoneNumber, code);
         
         verifyCodes.set(phoneNumber, { 
-            code, 
-            expire: Date.now() + 2 * 60 * 1000, // 2分钟有效
+            code, type, attempts: 0,
+            expire: Date.now() + CODE_TTL_MS,
             lastSentTime: Date.now(),
             ip: clientIp
         });
@@ -75,15 +95,15 @@ router.post('/send-code', async (req, res) => {
 
 // 重置密码
 router.post('/reset-password', async (req, res) => {
-    const { phoneNumber, code, newPassword } = req.body;
+    const { phoneNumber, code, newPassword } = req.body || {};
 
     try {
-        // 1. 校验验证码
-        const record = verifyCodes.get(phoneNumber);
-        if (!record || record.code !== code || Date.now() > record.expire) {
+        if (!validPassword(newPassword)) {
+            return res.status(400).json({ message: '密码长度至少为6位' });
+        }
+        if (!consumeCode(phoneNumber, 'reset', code)) {
             return res.status(400).json({ message: '验证码无效或已过期' });
         }
-        verifyCodes.delete(phoneNumber);
 
         // 2. 更新密码
         const salt = await bcrypt.genSalt(10);
@@ -105,8 +125,8 @@ router.post('/reset-password', async (req, res) => {
 
 // 登录
 router.post('/login', async (req, res) => {
-    const { username, password } = req.body;
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const { username, password } = req.body || {};
+    const clientIp = req.ip || req.socket.remoteAddress;
 
     if (!username || !password) {
         return res.status(400).json({ message: '用户名和密码不能为空' });
@@ -164,15 +184,18 @@ router.post('/login', async (req, res) => {
 
 // 注册
 router.post('/register', async (req, res) => {
-    const { username, password, role: requestedRole, real_name, department, code } = req.body;
+    const { username, password, role: requestedRole, real_name, department, code } = req.body || {};
 
     try {
-        // 1. 校验验证码
-        const record = verifyCodes.get(username);
-        if (!record || record.code !== code || Date.now() > record.expire) {
+        if (!validPassword(password)) {
+            return res.status(400).json({ message: '密码长度至少为6位' });
+        }
+        if (typeof real_name !== 'string' || !real_name.trim()) {
+            return res.status(400).json({ message: '真实姓名不能为空' });
+        }
+        if (!consumeCode(username, 'register', code)) {
             return res.status(400).json({ message: '验证码无效或已过期' });
         }
-        verifyCodes.delete(username); // 校验成功后删除
 
         // 2. 手机号格式校验
         if (!/^1[3-9]\d{9}$/.test(username)) {
@@ -198,8 +221,8 @@ router.post('/register', async (req, res) => {
         const passwordHash = await bcrypt.hash(password, salt);
 
         if (requestedRole && requestedRole !== 'user') {
-            const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-            logger.warn(`娉ㄥ唽 role 瓒婃潈灏濊瘯: username=${username}, requestedRole=${requestedRole}, IP=${clientIp}`);
+            const clientIp = req.ip || req.socket.remoteAddress;
+            logger.warn(`注册时尝试越权指定角色: username=${username}, requestedRole=${requestedRole}, IP=${clientIp}`);
         }
 
         const result = await db.query(
@@ -207,13 +230,13 @@ router.post('/register', async (req, res) => {
             [username, passwordHash, 'user', real_name, finalDepartment, deptStatus]
         );
 
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        const clientIp = req.ip || req.socket.remoteAddress;
         logger.info(`新用户注册成功: ${username} (${real_name}) (IP: ${clientIp})`);
 
         res.status(201).json(result.rows[0]);
     } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: '服务器错误' });
+        if (err.code === '23505') return res.status(400).json({ message: '该手机号已注册' });
+        throw err;
     }
 });
 

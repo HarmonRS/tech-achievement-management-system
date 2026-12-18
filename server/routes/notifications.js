@@ -3,83 +3,14 @@ const router = express.Router();
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { pagination, validateId } = require('../utils/validation');
 const db = require('../db');
 const { verifyToken, isSystemAdmin } = require('../middleware/auth');
 
-// 辅助函数：获取所有搜索路径（主目录 + 备用目录）
-const getSearchPaths = () => {
-    const paths = [];
-    
-    // 1. 主目录
-    const mainDir = process.env.UPLOAD_DIR || 'uploads';
-    paths.push(path.isAbsolute(mainDir) ? mainDir : path.join(__dirname, '..', mainDir));
-    
-    // 2. 备用目录
-    if (process.env.UPLOAD_FALLBACK_DIRS) {
-        const fallbacks = process.env.UPLOAD_FALLBACK_DIRS.split(',').map(p => p.trim()).filter(p => p);
-        fallbacks.forEach(p => {
-            const absPath = path.isAbsolute(p) ? p : path.join(__dirname, '..', p);
-            // 避免重复
-            if (!paths.includes(absPath)) {
-                paths.push(absPath);
-            }
-        });
-    }
+const { sanitizeNotificationHtml } = require('../utils/notificationHtml');
+const { getUploadRootDir, findFile, cleanupUploadedFiles, removeStoredFiles } = require('../utils/uploadPaths');
 
-    // 3. 默认 uploads 目录 (自动兜底)
-    // 即使未配置 UPLOAD_FALLBACK_DIRS，也自动查找默认的 uploads 目录，确保旧文件可访问
-    const defaultUploads = path.join(__dirname, '..', 'uploads');
-    const isDefaultIncluded = paths.some(p => path.resolve(p) === path.resolve(defaultUploads));
-    
-    if (!isDefaultIncluded) {
-        paths.push(defaultUploads);
-    }
-    
-    return paths;
-};
-
-// 辅助函数：查找文件（支持多路径回退）
-const findFile = (relativePath) => {
-    const searchPaths = getSearchPaths();
-    for (const rootDir of searchPaths) {
-        const fullPath = path.join(rootDir, relativePath);
-        if (fs.existsSync(fullPath)) {
-            return fullPath;
-        }
-    }
-    return null;
-};
-
-// 辅助函数：获取上传根目录的绝对路径 (仅用于写入新文件)
-const getUploadRootDir = () => {
-    const uploadDir = process.env.UPLOAD_DIR || 'uploads';
-    if (path.isAbsolute(uploadDir)) {
-        return uploadDir;
-    } else {
-        return path.join(__dirname, '..', uploadDir);
-    }
-};
-
-const cleanupUploadedFiles = (files = []) => {
-    for (const file of files) {
-        if (!file || !file.path) continue;
-        try {
-            if (fs.existsSync(file.path)) {
-                fs.unlinkSync(file.path);
-            }
-        } catch (e) {
-            // Ignore cleanup failure
-        }
-    }
-};
-
-const sanitizeNotificationHtml = (html = '') => {
-    return String(html)
-        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-        .replace(/\son\w+\s*=\s*(['"]).*?\1/gi, '')
-        .replace(/\son\w+\s*=\s*[^\s>]+/gi, '')
-        .replace(/javascript:/gi, '');
-};
+router.param('id', validateId);
 
 // 配置 Multer 用于文件上传
 const storage = multer.diskStorage({
@@ -123,8 +54,8 @@ const upload = multer({
 
 // 获取通知列表 (所有登录用户)
 router.get('/', verifyToken, async (req, res) => {
-    const { page = 1, limit = 10, keyword } = req.query;
-    const offset = (page - 1) * limit;
+    const { keyword } = req.query;
+    const { page, limit, offset } = pagination(req.query, 10, 100);
 
     try {
         let query = 'SELECT n.*, u.real_name as publisher_real_name FROM notifications n LEFT JOIN users u ON n.publisher_id = u.id WHERE 1=1';
@@ -145,9 +76,9 @@ router.get('/', verifyToken, async (req, res) => {
         const result = await db.query(query, [...params, limit, offset]);
         
         res.json({
-            list: result.rows,
+            list: result.rows.map(row => ({ ...row, content: sanitizeNotificationHtml(row.content) })),
             total,
-            page: parseInt(page),
+            page,
             totalPages: Math.ceil(total / limit)
         });
     } catch (err) {
@@ -164,6 +95,7 @@ router.get('/:id', verifyToken, async (req, res) => {
         if (result.rows.length === 0) return res.status(404).json({ message: '通知不存在' });
         
         const notification = result.rows[0];
+        notification.content = sanitizeNotificationHtml(notification.content);
         
         // 获取附件
         const attachmentsRes = await db.query('SELECT * FROM notification_attachments WHERE notification_id = $1', [id]);
@@ -197,15 +129,17 @@ router.post('/', verifyToken, isSystemAdmin, (req, res, next) => {
         return res.status(400).json({ message: '标题和内容不能为空' });
     }
 
-    const client = await db.pool.connect();
+    let client;
+    let notificationId;
     try {
+        client = await db.pool.connect();
         await client.query('BEGIN');
 
         const result = await client.query(
             'INSERT INTO notifications (title, content, publisher_id, publisher_name, is_top) VALUES ($1, $2, $3, $4, $5) RETURNING id',
             [title, safeContent, publisher_id, publisher_name, is_top === 'true']
         );
-        const notificationId = result.rows[0].id;
+        notificationId = result.rows[0].id;
 
         // 保存附件
         for (const file of files) {
@@ -227,15 +161,14 @@ router.post('/', verifyToken, isSystemAdmin, (req, res, next) => {
         }
 
         await client.query('COMMIT');
-        res.status(201).json({ message: '发布成功', id: notificationId });
     } catch (err) {
-        await client.query('ROLLBACK');
         cleanupUploadedFiles(files);
-        console.error(err);
-        res.status(500).json({ message: '服务器错误' });
+        await client?.query('ROLLBACK');
+        throw err;
     } finally {
-        client.release();
+        client?.release();
     }
+    res.status(201).json({ message: '发布成功', id: notificationId });
 });
 
 // 删除通知 (仅超管和维护员)
@@ -245,28 +178,21 @@ router.delete('/:id', verifyToken, isSystemAdmin, async (req, res) => {
     try {
         await client.query('BEGIN');
 
-        // 获取附件并删除文件
+        // 保留附件路径，提交成功后清理文件
         const filesRes = await client.query('SELECT file_path FROM notification_attachments WHERE notification_id = $1', [id]);
         
-        for (const row of filesRes.rows) {
-            const filePath = findFile(row.file_path);
-            if (filePath) {
-                try { fs.unlinkSync(filePath); } catch (e) {}
-            }
-        }
-
         // 级联删除会自动删除 notification_attachments 表中的记录
         await client.query('DELETE FROM notifications WHERE id = $1', [id]);
 
         await client.query('COMMIT');
-        res.json({ message: '删除成功' });
+        removeStoredFiles(filesRes.rows);
     } catch (err) {
         await client.query('ROLLBACK');
-        console.error(err);
-        res.status(500).json({ message: '服务器错误' });
+        throw err;
     } finally {
         client.release();
     }
+    res.json({ message: '删除成功' });
 });
 
 // 下载附件

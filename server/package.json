@@ -7,7 +7,7 @@
     "init-db": "node scripts/create_db.js && node scripts/setup.js",
     "seed-500k": "node scripts/seed_data_limited_500k.js",
     "seed-500k:clean": "node scripts/seed_data_limited_500k.js --clean",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test tests/*.test.js"
   },
   "keywords": [],
   "author": "",
@@ -30,6 +30,7 @@
     "morgan": "^1.10.1",
     "multer": "^2.0.2",
     "pg": "^8.16.3",
+    "sanitize-html": "^2.19.0",
     "winston": "^3.19.0",
     "winston-daily-rotate-file": "^5.0.0"
   }

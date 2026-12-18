@@ -3,8 +3,12 @@ const router = express.Router();
 const db = require('../db');
 const { verifyToken, isSystemAdmin } = require('../middleware/auth');
 
+const { validateId } = require('../utils/validation');
+router.param('id', validateId);
+
 // 定义允许管理的字典表映射
 const tableMap = {
+    __proto__: null,
     'departments': 'departments',
     'organizations': 'dict_organizations',
     'award-types': 'dict_award_types',
@@ -63,106 +67,86 @@ router.post('/:type', verifyToken, isSystemAdmin, async (req, res) => {
     }
 });
 
-// 通用修改接口 (系统管理员：超管或维护员)
-router.put('/:type/:id', verifyToken, isSystemAdmin, async (req, res) => {
-    const tableName = tableMap[req.params.type];
-    if (!tableName) return res.status(404).json({ message: '未知的字典类型' });
+// 修改和删除使用同一份引用关系。表名和列名仅来自内部白名单。
+const references = {
+    organizations: [
+        ['achievement_award', 'award_unit'],
+        ['achievement_project', 'source'],
+        ['achievement_monograph', 'publisher'],
+        ['achievement_software', 'owner_unit'],
+        ['achievement_paper', 'first_unit']
+    ],
+    'award-types': [['achievement_award', 'award_type']],
+    'award-levels': [['achievement_award', 'award_level']],
+    'paper-types': [['achievement_paper', 'paper_type']],
+    'standard-types': [['achievement_standard', 'standard_type']],
+    'project-categories': [
+        ['achievement_project', 'project_category'],
+        ['achievement_transformation', 'project_category']
+    ],
+    'forest-seed-abbrs': [['achievement_forest_seed', 'cert_no_abbr']]
+};
 
-    const { id } = req.params;
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ message: '名称不能为空' });
-
-    try {
-        const result = await db.query(
-            `UPDATE ${tableName} SET name = $1 WHERE id = $2 RETURNING *`,
-            [name, id]
+async function updateReferences(client, type, oldName, newName) {
+    const values = [oldName, newName];
+    if (type === 'departments') {
+        await client.query(
+            `UPDATE users SET department = $2,
+                dept_status = CASE WHEN $2 = '待定' THEN 'pending' ELSE dept_status END
+             WHERE department = $1`, values
         );
-        if (result.rows.length === 0) return res.status(404).json({ message: '记录不存在' });
-        res.json(result.rows[0]);
-    } catch (err) {
-        if (err.code === '23505') {
-            return res.status(400).json({ message: '名称已存在' });
-        }
-        res.status(500).json({ message: '服务器错误' });
+        await client.query(
+            'UPDATE achievements SET assigned_departments = array_replace(assigned_departments, $1, $2) WHERE $1 = ANY(assigned_departments)',
+            values
+        );
     }
-});
+    for (const [table, column] of references[type] || []) {
+        await client.query(`UPDATE ${table} SET ${column} = $2 WHERE ${column} = $1`, values);
+    }
+}
 
-// 通用删除接口 (系统管理员：超管或维护员)
-router.delete('/:type/:id', verifyToken, isSystemAdmin, async (req, res) => {
-    const type = req.params.type;
-    const tableName = tableMap[type];
-    if (!tableName) return res.status(404).json({ message: '未知的字典类型' });
+async function changeItem(req, res) {
+    const { type, id } = req.params;
+    const table = tableMap[type];
+    if (!table) return res.status(404).json({ message: '未知的字典类型' });
 
-    const { id } = req.params;
+    const deleting = req.method === 'DELETE';
+    const newName = deleting ? '待定' : typeof req.body?.name === 'string' && req.body.name.trim();
+    if (!newName) return res.status(400).json({ message: '名称不能为空' });
 
+    const client = await db.pool.connect();
     try {
-        // 获取名称用于后续逻辑或检查
-        const checkResult = await db.query(`SELECT name FROM ${tableName} WHERE id = $1`, [id]);
-        if (checkResult.rows.length === 0) return res.status(404).json({ message: '记录不存在' });
-        
-        const name = checkResult.rows[0].name;
-
-        // 检查是否是“待定”
-        if (name === '待定') {
-            return res.status(400).json({ message: '系统保留项“待定”不能删除' });
-        }
-
-        // 开启事务处理级联更新
-        const client = await db.pool.connect();
-        try {
-            await client.query('BEGIN');
-
-            // 1. 执行级联更新逻辑
-            if (type === 'departments') {
-                // 更新用户表：部门设为待定，状态设为 pending
-                await client.query(
-                    "UPDATE users SET department = '待定', dept_status = 'pending' WHERE department = $1",
-                    [name]
-                );
-                // 更新成果表：替换归属部门数组中的项
-                await client.query(
-                    "UPDATE achievements SET assigned_departments = array_replace(assigned_departments, $1, '待定') WHERE $1 = ANY(assigned_departments)",
-                    [name]
-                );
-            } else if (type === 'organizations') {
-                await client.query("UPDATE achievement_award SET award_unit = '待定' WHERE award_unit = $1", [name]);
-                await client.query("UPDATE achievement_project SET source = '待定' WHERE source = $1", [name]);
-                await client.query("UPDATE achievement_monograph SET publisher = '待定' WHERE publisher = $1", [name]);
-                // achievement_plan 表没有 unit 字段，跳过
-                // achievement_transformation 表没有 receiver_unit 字段，跳过
-                await client.query("UPDATE achievement_software SET owner_unit = '待定' WHERE owner_unit = $1", [name]); // 修正字段名 owner -> owner_unit
-                await client.query("UPDATE achievement_paper SET first_unit = '待定' WHERE first_unit = $1", [name]);
-            } else if (type === 'award-types') {
-                await client.query("UPDATE achievement_award SET award_type = '待定' WHERE award_type = $1", [name]);
-            } else if (type === 'award-levels') {
-                await client.query("UPDATE achievement_award SET award_level = '待定' WHERE award_level = $1", [name]);
-            } else if (type === 'paper-types') {
-                await client.query("UPDATE achievement_paper SET paper_type = '待定' WHERE paper_type = $1", [name]);
-            } else if (type === 'standard-types') {
-                await client.query("UPDATE achievement_standard SET standard_type = '待定' WHERE standard_type = $1", [name]);
-            } else if (type === 'project-categories') {
-                await client.query("UPDATE achievement_project SET project_category = '待定' WHERE project_category = $1", [name]);
-            } else if (type === 'leader-departments') {
-                // 领导层部门字典仅用于筛选，删除时不影响其他表数据
-            } else if (type === 'forest-seed-abbrs') {
-                await client.query("UPDATE achievement_forest_seed SET cert_no_abbr = '待定' WHERE cert_no_abbr = $1", [name]);
-            }
-
-            // 2. 执行删除
-            await client.query(`DELETE FROM ${tableName} WHERE id = $1`, [id]);
-
-            await client.query('COMMIT');
-            res.json({ message: '删除成功，关联数据已同步为“待定”' });
-        } catch (err) {
+        await client.query('BEGIN');
+        const current = await client.query(`SELECT * FROM ${table} WHERE id = $1 FOR UPDATE`, [id]);
+        if (!current.rows.length) {
             await client.query('ROLLBACK');
-            throw err;
-        } finally {
-            client.release();
+            return res.status(404).json({ message: '记录不存在' });
         }
+        const oldName = current.rows[0].name;
+        if (oldName === '待定' || (!deleting && newName === '待定')) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: '系统保留项“待定”不能修改或删除' });
+        }
+
+        let item = current.rows[0];
+        if (!deleting && oldName !== newName) {
+            const updated = await client.query(`UPDATE ${table} SET name = $1 WHERE id = $2 RETURNING *`, [newName, id]);
+            item = updated.rows[0];
+        }
+        if (oldName !== newName) await updateReferences(client, type, oldName, newName);
+        if (deleting) await client.query(`DELETE FROM ${table} WHERE id = $1`, [id]);
+        await client.query('COMMIT');
+        res.json(deleting ? { message: '删除成功，关联数据已同步为“待定”' } : item);
     } catch (err) {
-        console.error(err);
-        res.status(500).json({ message: '服务器错误' });
+        await client.query('ROLLBACK');
+        if (err.code === '23505') return res.status(400).json({ message: '名称已存在' });
+        throw err;
+    } finally {
+        client.release();
     }
-});
+}
+
+router.put('/:type/:id', verifyToken, isSystemAdmin, changeItem);
+router.delete('/:type/:id', verifyToken, isSystemAdmin, changeItem);
 
 module.exports = router;

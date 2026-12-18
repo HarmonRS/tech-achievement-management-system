@@ -3,6 +3,8 @@ const OpenApi = require('@alicloud/openapi-client');
 const Util = require('@alicloud/tea-util');
 
 class SmsClient {
+  static CODE_TTL_MINUTES = 5;
+
   static createClient() {
     let config = new OpenApi.Config({
       accessKeyId: process.env.ALIBABA_CLOUD_ACCESS_KEY_ID,
@@ -18,7 +20,7 @@ class SmsClient {
       signName: process.env.SMS_SIGN_NAME,
       templateCode: process.env.SMS_TEMPLATE_CODE,
       phoneNumber: phoneNumber,
-      templateParam: `{"code":"${code}","min":"5"}`,
+      templateParam: `{"code":"${code}","min":"${this.CODE_TTL_MINUTES}"}`,
     });
     let runtime = new Util.RuntimeOptions({});
     try {

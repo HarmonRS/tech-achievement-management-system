@@ -23,7 +23,28 @@ const AI_PROVIDER_PRIORITY = String(process.env.AI_PROVIDER_PRIORITY || 'deepsee
 const AI_NAME_MAX_ITEMS_DEFAULT = normalizePositiveInt(process.env.AI_NAME_MAX_ITEMS_DEFAULT, 100, 20, 500);
 const AI_NAME_MAX_ITEMS_HARD_LIMIT = normalizePositiveInt(process.env.AI_NAME_MAX_ITEMS_HARD_LIMIT, 300, 50, 1000);
 
-const ADMIN_ROLES = new Set(['admin', 'super_admin', 'senior_user', 'intermediate_user']);
+const rateLimit = require('express-rate-limit');
+router.use(rateLimit({
+    windowMs: 60 * 1000,
+    limit: 15,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { message: 'AI 分析请求过于频繁，请稍后再试' }
+}));
+
+const AI_ERROR = 'AI 分析失败，请稍后重试';
+const FULL_ACCESS = new Set(['admin', 'super_admin', 'maintainer']);
+
+function canAnalyze(user) {
+    return FULL_ACCESS.has(user.role) || user.role === 'senior_user' ||
+        (user.role === 'intermediate_user' && !!normalizeFilter(user.department));
+}
+
+// Node may mark a fully consumed request destroyed while its response is still open.
+function clientDisconnected(req, res) {
+    return res.destroyed || res.writableEnded || req.socket?.destroyed || (req.destroyed && !req.complete);
+}
+
 const SUPPORTED_PROVIDERS = new Set(['auto', 'deepseek']);
 const SUPPORTED_MODES = new Set(['standard', 'deep']);
 const SUPPORTED_NAME_STRATEGIES = new Set(['latest', 'balanced']);
@@ -157,6 +178,7 @@ const postJson = (urlString, payload, headers = {}, timeoutMs = 30000) => {
                 ...headers
             }
         }, (res) => {
+            res.on('error', reject);
             let raw = '';
             res.setEncoding('utf8');
             res.on('data', (chunk) => {
@@ -189,7 +211,7 @@ const postJson = (urlString, payload, headers = {}, timeoutMs = 30000) => {
 };
 
 const writeSse = (res, event, payload) => {
-    if (res.writableEnded) return;
+    if (res.destroyed || res.writableEnded) return;
     res.write(`event: ${event}\n`);
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
 };
@@ -201,7 +223,7 @@ const extractChoiceText = (parsed) => {
     return '';
 };
 
-const streamProviderToClient = ({ req, res, provider, config, systemPrompt, userPrompt, maxTokens = AI_MAX_TOKENS, timeoutMs = 30000 }) => {
+const streamProviderToClient = ({ res, provider, config, systemPrompt, userPrompt, maxTokens = AI_MAX_TOKENS, timeoutMs = 30000 }) => {
     return new Promise((resolve, reject) => {
         const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
         const url = new URL(endpoint);
@@ -224,14 +246,13 @@ const streamProviderToClient = ({ req, res, provider, config, systemPrompt, user
         let rawFallbackBuffer = '';
         let metaSent = false;
         const onClientClose = () => {
-            if (!upstreamReq.destroyed) {
-                upstreamReq.destroy(new Error('client closed connection'));
-            }
+            settle(reject, new Error('client closed connection'));
+            if (!upstreamReq.destroyed) upstreamReq.destroy();
         };
         const settle = (fn, value) => {
             if (settled) return;
             settled = true;
-            req.off('close', onClientClose);
+            res.off('close', onClientClose);
             fn(value);
         };
 
@@ -251,6 +272,7 @@ const streamProviderToClient = ({ req, res, provider, config, systemPrompt, user
         }, (upstreamRes) => {
             const statusCode = upstreamRes.statusCode || 500;
             upstreamRes.setEncoding('utf8');
+            upstreamRes.on('error', err => settle(reject, err));
 
             if (statusCode < 200 || statusCode >= 300) {
                 let errRaw = '';
@@ -329,9 +351,6 @@ const streamProviderToClient = ({ req, res, provider, config, systemPrompt, user
                 settle(resolve, { provider, model: config.model, tokenChars });
             });
 
-            upstreamRes.on('error', (err) => {
-                settle(reject, err);
-            });
         });
 
         upstreamReq.on('timeout', () => {
@@ -342,7 +361,7 @@ const streamProviderToClient = ({ req, res, provider, config, systemPrompt, user
             settle(reject, err);
         });
 
-        req.once('close', onClientClose);
+        res.once('close', onClientClose);
 
         upstreamReq.write(payload);
         upstreamReq.end();
@@ -387,7 +406,7 @@ const toPercent = (count, total) => {
 };
 
 const formatFilterValue = (key, value) => {
-    if (!value || value === 'all') return '鍏ㄩ儴';
+    if (!value || value === 'all') return '全部';
     if (key === 'type') return TYPE_LABEL_MAP[value] || value;
     if (key === 'status') return STATUS_LABEL_MAP[value] || value;
     return value;
@@ -408,7 +427,7 @@ const buildPromptDataset = (dataset) => {
             department: formatFilterValue('department', rawFilters.department)
         },
         overview: { total },
-        byType: (dataset?.byType || []).slice(0, 8).map((item) => ({
+        byType: (dataset?.byType || []).map((item) => ({
             type: TYPE_LABEL_MAP[item.type] || item.type,
             count: Number(item.count || 0),
             ratio: toPercent(item.count, total)
@@ -444,7 +463,11 @@ const buildPromptDataset = (dataset) => {
     };
 };
 
-const gatherAnalysisDataset = async (filters = {}, options = {}) => {
+const gatherAnalysisDataset = async (requestedFilters, options, user) => {
+    if (!canAnalyze(user)) throw new Error('Invalid AI analysis scope');
+    const filters = { ...requestedFilters };
+    if (!FULL_ACCESS.has(user.role)) filters.status = 'approved';
+    if (user.role === 'intermediate_user') filters.department = user.department;
     const { whereSql, params, department } = buildWhereClause(filters);
     const scopedParams = department ? [...params, department] : params;
     const scopedWhere = department ? `${whereSql} AND owner_department = $${params.length + 1}` : whereSql;
@@ -524,6 +547,7 @@ const gatherAnalysisDataset = async (filters = {}, options = {}) => {
             SELECT d.name AS department
             FROM departments d, leader_dept_array lda
             WHERE d.name::text <> ALL(lda.names)
+              ${department ? `AND d.name = $${scopedParams.length}` : ''}
          )
          SELECT ds.department, COUNT(oa.id)::int AS count
          FROM department_scope ds
@@ -553,7 +577,7 @@ const gatherAnalysisDataset = async (filters = {}, options = {}) => {
     const qualityRes = await db.query(
         `${ownerAchievementsCte}
          SELECT
-           COUNT(*) FILTER (WHERE contributors IS NULL OR jsonb_array_length(contributors) = 0)::int AS empty_contributors,
+           COUNT(*) FILTER (WHERE CASE WHEN jsonb_typeof(contributors) = 'array' THEN jsonb_array_length(contributors) = 0 ELSE true END)::int AS empty_contributors,
            COUNT(*) FILTER (WHERE owner_department IS NULL)::int AS empty_departments,
            COUNT(*) FILTER (WHERE remarks IS NULL OR LENGTH(BTRIM(remarks)) = 0)::int AS empty_remarks
          FROM owner_achievements
@@ -765,7 +789,7 @@ const callProvider = async (provider, config, systemPrompt, userPrompt, maxToken
 };
 
 router.post('/achievements', verifyToken, async (req, res) => {
-    if (!ADMIN_ROLES.has(req.user.role)) {
+    if (!canAnalyze(req.user)) {
         return res.status(403).json({ message: 'No permission to use AI analysis.' });
     }
 
@@ -789,25 +813,29 @@ router.post('/achievements', verifyToken, async (req, res) => {
     const nameLimit = normalizeNameLimit(req.body?.nameLimit);
     const nameStrategy = normalizeNameStrategy(req.body?.nameStrategy);
     const analysisOptions = { mode, nameLimit, nameStrategy };
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const clientIp = req.ip || req.socket.remoteAddress;
 
     try {
-        const dataset = await gatherAnalysisDataset(filters, analysisOptions);
+        const dataset = await gatherAnalysisDataset(filters, analysisOptions, req.user);
+        if (clientDisconnected(req, res)) return;
         const { systemPrompt, userPrompt } = buildPrompt(question, dataset);
         const triedProviders = [];
         const errors = [];
         let aiResult = null;
 
         for (const provider of providerOrder) {
+            if (clientDisconnected(req, res)) return;
             triedProviders.push(provider);
             try {
                 aiResult = await callProvider(provider, providerConfigs[provider], systemPrompt, userPrompt, AI_MAX_TOKENS);
                 break;
             } catch (providerErr) {
-                errors.push(`${provider}: ${providerErr.message}`);
+                if (clientDisconnected(req, res)) return;
+                errors.push(`${provider}: ${providerErr.stack || providerErr.message}`);
             }
         }
 
+        if (clientDisconnected(req, res)) return;
         if (!aiResult) {
             throw new Error(`All AI providers failed: ${errors.join(' | ')}`);
         }
@@ -834,13 +862,14 @@ router.post('/achievements', verifyToken, async (req, res) => {
             protection: dataset.protection
         });
     } catch (err) {
-        logger.error(`AI analysis failed for user ${req.user.username}: ${err.message}`);
-        res.status(500).json({ message: `AI analysis failed: ${err.message}` });
+        logger.error(`AI analysis failed for user ${req.user.username}: ${err.stack || err.message}`);
+        if (clientDisconnected(req, res)) return;
+        res.status(500).json({ message: AI_ERROR });
     }
 });
 
 router.post('/achievements/stream', verifyToken, async (req, res) => {
-    if (!ADMIN_ROLES.has(req.user.role)) {
+    if (!canAnalyze(req.user)) {
         return res.status(403).json({ message: 'No permission to use AI analysis.' });
     }
 
@@ -864,10 +893,11 @@ router.post('/achievements/stream', verifyToken, async (req, res) => {
     const nameLimit = normalizeNameLimit(req.body?.nameLimit);
     const nameStrategy = normalizeNameStrategy(req.body?.nameStrategy);
     const analysisOptions = { mode, nameLimit, nameStrategy };
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    const clientIp = req.ip || req.socket.remoteAddress;
 
     try {
-        const dataset = await gatherAnalysisDataset(filters, analysisOptions);
+        const dataset = await gatherAnalysisDataset(filters, analysisOptions, req.user);
+        if (clientDisconnected(req, res)) return;
         const { systemPrompt, userPrompt } = buildPrompt(question, dataset);
         const triedProviders = [];
         const errors = [];
@@ -882,10 +912,10 @@ router.post('/achievements/stream', verifyToken, async (req, res) => {
 
         let streamResult = null;
         for (const provider of providerOrder) {
+            if (clientDisconnected(req, res)) return;
             triedProviders.push(provider);
             try {
                 streamResult = await streamProviderToClient({
-                    req,
                     res,
                     provider,
                     config: providerConfigs[provider],
@@ -896,16 +926,19 @@ router.post('/achievements/stream', verifyToken, async (req, res) => {
                 });
                 break;
             } catch (providerErr) {
-                errors.push(`${provider}: ${providerErr.message}`);
+                if (clientDisconnected(req, res)) return;
+                errors.push(`${provider}: ${providerErr.stack || providerErr.message}`);
                 writeSse(res, 'provider_error', {
                     provider,
-                    message: providerErr.message
+                    message: AI_ERROR
                 });
             }
         }
 
+        if (clientDisconnected(req, res)) return;
         if (!streamResult) {
-            writeSse(res, 'error', { message: `All AI providers failed: ${errors.join(' | ')}` });
+            logger.error(`All AI providers failed: ${errors.join(' | ')}`);
+            writeSse(res, 'error', { message: AI_ERROR });
             writeSse(res, 'done', { success: false, triedProviders });
             res.end();
             return;
@@ -934,14 +967,15 @@ router.post('/achievements/stream', verifyToken, async (req, res) => {
         });
         res.end();
     } catch (err) {
-        logger.error(`AI stream analysis failed for user ${req.user.username}: ${err.message}`);
+        logger.error(`AI stream analysis failed for user ${req.user.username}: ${err.stack || err.message}`);
+        if (clientDisconnected(req, res)) return;
         if (res.headersSent) {
-            writeSse(res, 'error', { message: `AI analysis failed: ${err.message}` });
+            writeSse(res, 'error', { message: AI_ERROR });
             writeSse(res, 'done', { success: false });
             res.end();
             return;
         }
-        res.status(500).json({ message: `AI analysis failed: ${err.message}` });
+        res.status(500).json({ message: AI_ERROR });
     }
 });
 
