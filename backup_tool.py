@@ -304,7 +304,7 @@ class BackupApp:
                 '-p', self.config_mgr.get_env('DB_PORT', '5432'),
                 '-U', self.config_mgr.get_env('DB_USER', 'postgres'),
                 '-F', 'p', '-f', db_file,
-                self.config_mgr.get_env('DB_DATABASE', 'stsystem')
+                self.config_mgr.get_env('DB_DATABASE') or self.config_mgr.get_env('DB_NAME', 'stsystem')
             ]
             
             startupinfo = subprocess.STARTUPINFO()
@@ -342,11 +342,12 @@ class BackupApp:
             
             shutil.rmtree(temp_dir)
             self.log(f"备份成功: {zip_full_path}")
-            messagebox.showinfo("成功", f"备份已保存:\n{zip_full_path}")
+            self.root.after(0, lambda p=zip_full_path: messagebox.showinfo("成功", f"备份已保存:\n{p}"))
             
         except Exception as e:
-            self.log(f"错误: {e}")
-            messagebox.showerror("错误", str(e))
+            err_text = str(e)
+            self.log(f"错误: {err_text}")
+            self.root.after(0, lambda m=err_text: messagebox.showerror("错误", m))
 
     def start_restore(self):
         zip_path = filedialog.askopenfilename(filetypes=[("Zip", "*.zip")])
@@ -388,7 +389,7 @@ class BackupApp:
                 '-h', self.config_mgr.get_env('DB_HOST', 'localhost'),
                 '-p', self.config_mgr.get_env('DB_PORT', '5432'),
                 '-U', self.config_mgr.get_env('DB_USER', 'postgres'),
-                '-d', self.config_mgr.get_env('DB_DATABASE', 'stsystem'),
+                '-d', self.config_mgr.get_env('DB_DATABASE') or self.config_mgr.get_env('DB_NAME', 'stsystem'),
                 '-v', 'ON_ERROR_STOP=1', # 遇到错误立即停止
                 '-f', db_file
             ]
@@ -408,19 +409,25 @@ class BackupApp:
                     raise Exception(f"恢复失败: 数据库中已存在表或数据。\n请先清空数据库，或使用 scripts 中的脚本重置数据库。\n详细错误: {err_msg}")
                 raise Exception(f"数据库恢复失败: {err_msg}")
 
-            # 1.5 修复序列 (防止主键冲突)
+            # 1.5 修复序列 (防止主键冲突：非空表 is_called=true，空表置为 1 且 is_called=false)
             self.log("正在修复数据库序列...")
             fix_seq_sql = """
             DO $$
             DECLARE
                 r RECORD;
+                max_id BIGINT;
             BEGIN
                 FOR r IN 
                     SELECT table_name, column_name
                     FROM information_schema.columns
                     WHERE table_schema = 'public' AND column_default LIKE 'nextval%'
                 LOOP
-                    EXECUTE 'SELECT setval(' || quote_literal(pg_get_serial_sequence(r.table_name, r.column_name)) || ', COALESCE((SELECT MAX(' || quote_ident(r.column_name) || ') FROM ' || quote_ident(r.table_name) || '), 1), false)';
+                    EXECUTE 'SELECT MAX(' || quote_ident(r.column_name) || ') FROM ' || quote_ident(r.table_name) INTO max_id;
+                    IF max_id IS NULL THEN
+                        EXECUTE 'SELECT setval(' || quote_literal(pg_get_serial_sequence(r.table_name, r.column_name)) || ', 1, false)';
+                    ELSE
+                        EXECUTE 'SELECT setval(' || quote_literal(pg_get_serial_sequence(r.table_name, r.column_name)) || ', ' || max_id || ', true)';
+                    END IF;
                 END LOOP;
             END $$;
             """
@@ -430,7 +437,7 @@ class BackupApp:
                 '-h', self.config_mgr.get_env('DB_HOST', 'localhost'),
                 '-p', self.config_mgr.get_env('DB_PORT', '5432'),
                 '-U', self.config_mgr.get_env('DB_USER', 'postgres'),
-                '-d', self.config_mgr.get_env('DB_DATABASE', 'stsystem'),
+                '-d', self.config_mgr.get_env('DB_DATABASE') or self.config_mgr.get_env('DB_NAME', 'stsystem'),
                 '-c', fix_seq_sql
             ]
             
@@ -454,17 +461,27 @@ class BackupApp:
             
             files_src = os.path.join(temp_dir, "files")
             if os.path.exists(files_src):
-                for root, dirs, files in os.walk(files_src):
-                    for file in files:
-                        shutil.copy2(os.path.join(root, file), os.path.join(target_dir, file))
+                # 保留原相对子目录结构（跳过顶层按源目录分组的文件夹）
+                for top_entry in os.listdir(files_src):
+                    top_path = os.path.join(files_src, top_entry)
+                    if os.path.isdir(top_path):
+                        for root, dirs, files in os.walk(top_path):
+                            rel_dir = os.path.relpath(root, top_path)
+                            dest_dir = target_dir if rel_dir == "." else os.path.join(target_dir, rel_dir)
+                            os.makedirs(dest_dir, exist_ok=True)
+                            for file in files:
+                                shutil.copy2(os.path.join(root, file), os.path.join(dest_dir, file))
+                    elif os.path.isfile(top_path):
+                        shutil.copy2(top_path, os.path.join(target_dir, top_entry))
             
             shutil.rmtree(temp_dir)
             self.log("恢复成功！")
-            messagebox.showinfo("成功", "恢复完成！请重启服务。")
+            self.root.after(0, lambda: messagebox.showinfo("成功", "恢复完成！请重启服务。"))
             
         except Exception as e:
-            self.log(f"错误: {e}")
-            messagebox.showerror("错误", str(e))
+            err_text = str(e)
+            self.log(f"错误: {err_text}")
+            self.root.after(0, lambda m=err_text: messagebox.showerror("错误", m))
 
 if __name__ == "__main__":
     root = tk.Tk()

@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS achievement_report (
     achievement_id INTEGER REFERENCES achievements(id) ON DELETE CASCADE,
     report_type TEXT,
     recipient TEXT,
-    approver_id INTEGER REFERENCES users(id), -- 签批院领导ID
+    approver_id INTEGER REFERENCES users(id) ON DELETE SET NULL, -- 签批院领导ID
     approver_name VARCHAR(100) -- 签批院领导姓名 (冗余存储，方便显示)
 );
 
@@ -221,10 +221,10 @@ CREATE TABLE IF NOT EXISTS dict_planting_areas (
 -- 16. 审计日志表
 CREATE TABLE IF NOT EXISTS audit_logs (
     id SERIAL PRIMARY KEY,
-    user_id INTEGER REFERENCES users(id),
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     username VARCHAR(50),
-    real_name VARCHAR(50),
-    ip_address VARCHAR(50),
+    real_name VARCHAR(100),
+    ip_address VARCHAR(100),
     method VARCHAR(10),
     url TEXT,
     description VARCHAR(255),
@@ -238,7 +238,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     id SERIAL PRIMARY KEY,
     title VARCHAR(255) NOT NULL,
     content TEXT NOT NULL,
-    publisher_id INTEGER REFERENCES users(id),
+    publisher_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     publisher_name VARCHAR(100),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -259,6 +259,25 @@ CREATE TABLE IF NOT EXISTS notification_attachments (
 CREATE INDEX IF NOT EXISTS idx_achievements_user ON achievements(user_id);
 CREATE INDEX IF NOT EXISTS idx_achievements_type ON achievements(type);
 CREATE INDEX IF NOT EXISTS idx_achievements_status ON achievements(status);
+CREATE INDEX IF NOT EXISTS idx_achievements_date ON achievements(achievement_date);
+CREATE INDEX IF NOT EXISTS idx_achievements_created_at ON achievements(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_achievements_assigned_depts_gin ON achievements USING GIN (assigned_departments);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_paper_aid ON achievement_paper(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_project_aid ON achievement_project(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_award_aid ON achievement_award(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_standard_aid ON achievement_standard(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_monograph_aid ON achievement_monograph(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_report_aid ON achievement_report(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_plan_aid ON achievement_plan(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_patent_aid ON achievement_patent(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_transformation_aid ON achievement_transformation(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_software_aid ON achievement_software(achievement_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_achievement_forest_seed_aid ON achievement_forest_seed(achievement_id);
+CREATE INDEX IF NOT EXISTS idx_achievement_attachments_aid ON achievement_attachments(achievement_id);
+CREATE INDEX IF NOT EXISTS idx_notification_attachments_nid ON notification_attachments(notification_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_username ON audit_logs(username);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_description ON audit_logs(description);
 
 -- 19. 成果审核历史表（驳回 / 通过 / 重新提交的过程留痕）
 CREATE TABLE IF NOT EXISTS achievement_audit_history (
