@@ -73,6 +73,19 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         remarks: achievement.remarks
       };
 
+      // 报告类：把已保存的签批院领导回填到选择框（UserSearchSelect 的值为 JSON 字符串）
+      if (achievement.type === 'report') {
+        const reportDetails = achievement.details || {};
+        if (reportDetails.approver_name) {
+          formData.approver = JSON.stringify({
+            id: reportDetails.approver_id,
+            real_name: reportDetails.approver_name,
+            phone: '',
+            department: ''
+          });
+        }
+      }
+
       // 统一处理完成人数据，适配 UserSearchSelect
       const contributors = achievement.contributors || [];
       formData.contributors = contributors.map(c => ({
@@ -160,7 +173,7 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
         };
       }).filter(c => c.name);
 
-      const { name, achievement_date, remarks, contributors: _ignoredContributors, ...details } = values;
+      const { name, achievement_date, remarks, contributors: _ignoredContributors, approver, ...details } = values;
 
       // dayjs 对象统一转成 YYYY-MM-DD；多选（数组）统一用、连接
       Object.keys(details).forEach(key => {
@@ -171,6 +184,17 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
           details[key] = value.join('、');
         }
       });
+
+      // 处理签批领导（与上传表单保持一致）
+      if (data && data.type === 'report' && approver) {
+        try {
+          const approverUser = JSON.parse(approver);
+          details.approver_id = approverUser.id;
+          details.approver_name = approverUser.real_name;
+        } catch (e) {
+          console.error('解析签批领导信息失败', e);
+        }
+      }
 
       // 改用 FormData 提交，便于同时携带新增附件
       const formData = new FormData();
@@ -417,6 +441,14 @@ const AchievementEdit = ({ id, open, onClose, onSave }) => {
             {commonFields}
             <Form.Item name="report_type" label="技术报告类型" rules={[{ required: true }]}><Input /></Form.Item>
             <Form.Item name="recipient" label="发布（提报）对象" rules={[{ required: true }]}><Input /></Form.Item>
+            <Form.Item
+              name="approver"
+              label="签批院领导"
+              rules={[{ required: true, message: '请选择签批院领导' }]}
+              tooltip="仅显示领导层部门的用户"
+            >
+              <UserSearchSelect placeholder="搜索并选择签批领导" leaderOnly={true} />
+            </Form.Item>
           </>
         );
       case 'plan':

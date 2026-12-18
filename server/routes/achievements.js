@@ -458,6 +458,11 @@ router.post('/', verifyToken, (req, res, next) => {
         }
     }
 
+    if (type === 'report' && !String(parsedDetails.approver_name || '').trim()) {
+        cleanupUploadedFiles(req.files || []);
+        return res.status(400).json({ message: '技术报告需选择签批院领导' });
+    }
+
     if (type === 'monograph') {
         const publisher = String(parsedDetails.publisher || '').trim();
         const isbn = String(parsedDetails.isbn || '').trim();
@@ -1466,6 +1471,26 @@ router.put('/:id', verifyToken, uploadAny, async (req, res) => {
         }
 
         const type = achievement.type;
+
+        if (type === 'report') {
+            // 旧版前端或未传该字段的请求：保留原签批院领导，避免编辑其他内容时被清空
+            if (!String(parsedDetails.approver_name || '').trim()) {
+                const curApproverRes = await client.query(
+                    'SELECT approver_id, approver_name FROM achievement_report WHERE achievement_id = $1',
+                    [id]
+                );
+                const curApprover = curApproverRes.rows[0] || {};
+                if (curApprover.approver_name) {
+                    parsedDetails.approver_name = curApprover.approver_name;
+                    parsedDetails.approver_id = curApprover.approver_id;
+                }
+            }
+            if (!String(parsedDetails.approver_name || '').trim()) {
+                await client.query('ROLLBACK');
+                cleanupUploadedFiles(files);
+                return res.status(400).json({ message: '技术报告需选择签批院领导' });
+            }
+        }
 
         if (type === 'monograph') {
             const publisher = String(parsedDetails.publisher || '').trim();

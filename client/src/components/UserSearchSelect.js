@@ -33,6 +33,24 @@ const UserSearchSelect = ({ value, onChange, placeholder, style, leaderOnly = fa
     return keys;
   }, [watchedContributors, value]);
 
+  // 编辑时已有选中人员不在搜索结果里，单独生成一个选项用于回显姓名
+  const currentOption = useMemo(() => {
+    if (!value) return null;
+    try {
+      const user = typeof value === 'string' ? JSON.parse(value) : value;
+      if (!user || !user.real_name) return null;
+      const phone = user.phone ? ` (${user.phone})` : '';
+      const department = user.department ? ` - ${user.department}` : '';
+      return {
+        label: `${user.real_name}${phone}${department}`,
+        value: typeof value === 'string' ? value : JSON.stringify(user),
+        key: user.phone || String(user.id || 'current')
+      };
+    } catch (e) {
+      return null;
+    }
+  }, [value]);
+
   const fetchUser = useMemo(
     () => debounce(async (search) => {
       if (!search || search.trim() === '') return;
@@ -90,6 +108,9 @@ const UserSearchSelect = ({ value, onChange, placeholder, style, leaderOnly = fa
       notFoundContent={fetching ? <Spin size='small' /> : '暂无可选人员'}
       style={style}
     >
+      {currentOption && !options.some(opt => opt.value === currentOption.value) && (
+        <Option key={`current-${currentOption.key}`} value={currentOption.value}>{currentOption.label}</Option>
+      )}
       {options
         .filter(opt => !excludedKeys.has(getUserKey(opt.value)))
         .map(opt => (
