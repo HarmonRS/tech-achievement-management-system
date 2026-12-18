@@ -213,8 +213,8 @@ const Dashboard = () => {
               {record.status === 'rejected' ? '修改重提' : '修改'}
             </Button>
           )}
-          {(user.role === 'super_admin' || (user.role === 'admin' && record.status === 'rejected') || (user.role === 'user' && record.status === 'pending' && record.user_id === user.id)) && (
-            <Popconfirm title="确定删除吗？" onConfirm={() => handleDelete(record.id)}>
+          {(user.role === 'super_admin' || (record.user_id === user.id && ['pending', 'rejected'].includes(record.status))) && (
+            <Popconfirm title="确定删除吗？删除后无法恢复，需要重新填报。" onConfirm={() => handleDelete(record.id)}>
               <Button size="small" danger icon={<DeleteOutlined />}>删除</Button>
             </Popconfirm>
           )}
@@ -232,7 +232,7 @@ const Dashboard = () => {
       message.success('删除成功');
       fetchDashboardData();
     } catch (error) {
-      message.error('删除失败');
+      message.error(error.response?.data?.message || '删除失败');
     }
   };
 
