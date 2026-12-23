@@ -142,10 +142,11 @@ router.put('/:id', verifyToken, isSystemAdmin, async (req, res, next) => {
     try {
         const deptStatus = await departmentStatus(role, department);
         const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+        // PostgreSQL 17 对同一参数在赋值与 IS DISTINCT FROM 中的类型推断不同，需显式指定类型
         const result = await db.query(
             `UPDATE users SET username=$1, role=$2, real_name=$3, department=$4, dept_status=$5,
                 password_hash = COALESCE($6, password_hash),
-                token_version = CASE WHEN role IS DISTINCT FROM $2 OR $6 IS NOT NULL
+                token_version = CASE WHEN role IS DISTINCT FROM $2::varchar OR $6 IS NOT NULL
                     THEN ${nextVersion} ELSE token_version END
              WHERE id=$7`,
             [username, role, real_name, department || null, deptStatus, passwordHash, id]

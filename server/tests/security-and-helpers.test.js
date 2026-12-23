@@ -327,7 +327,7 @@ test('super admin edits require a valid role and department, and map duplicate u
     }
     query = async sql => {
         if (sql.startsWith('SELECT')) return { rows: [{}] };
-        assert.match(sql, /role IS DISTINCT FROM \$2/);
+        assert.match(sql, /role IS DISTINCT FROM \$2::varchar/);
         throw Object.assign(new Error('duplicate'), { code: '23505' });
     };
     assert.equal((await request('PUT', '/users/2', valid)).status, 400);
